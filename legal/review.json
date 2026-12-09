@@ -1,0 +1,31 @@
+{
+  "reviewedOn": "2026-12-09",
+  "scope": "Implementation accuracy and bilingual editorial review of the current beta; not legal-professional certification or store approval.",
+  "operator": "CHEUNG TIN CHAU JUSTIN",
+  "supportEmail": "1212app.support@gmail.com",
+  "publicDocuments": [
+    "terms",
+    "privacy",
+    "safety",
+    "delete-account"
+  ],
+  "currentLimitations": [
+    "Automated cloud account deletion is not enabled. Email opens a user-sent request, not instant erasure.",
+    "Cloud photos and background delivery still require external activation/deployment."
+  ],
+  "storeReleaseReady": false,
+  "references": [
+    {
+      "title": "Google Play User Data",
+      "url": "https://support.google.com/googleplay/android-developer/answer/10144311?hl=en"
+    },
+    {
+      "title": "Google Play account deletion requirements",
+      "url": "https://support.google.com/googleplay/android-developer/answer/13327111?hl=en"
+    },
+    {
+      "title": "PCPD six data protection principles",
+      "url": "https://www.pcpd.org.hk/english/data_privacy_law/6_data_protection_principles/principles.html"
+    }
+  ]
+}

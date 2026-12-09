@@ -13,7 +13,7 @@ This repository stores the app source and its version history. The initial sourc
 - `test/`: Flutter unit and widget tests.
 - `third_party/firebase_auth/`: the locally patched authentication package used by `pubspec.yaml`.
 - `assets/`, `tools/`: production branding assets and asset-generation helpers.
-- `legal/`, `public/legal/`: legal document configuration and generated **unpublished drafts**.
+- `legal/`, `public/legal/`: legal document configuration and generated public current-policy pages.
 - `tool/`: verification and deployment helpers; several are specific to the original development Mac.
 
 ## Development setup
@@ -62,7 +62,7 @@ Source implementation and automated tests do not mean every external service has
 - Cloud photo sharing still needs Storage activation and matching Storage rules deployment. Photos waiting on a device are not proof of cross-device delivery.
 - Notification/account-deletion Functions still need deployment and live verification.
 - Phone SMS, Apple sign-in/APNs and store distribution have separate account/configuration requirements.
-- Terms, Privacy and Safety pages remain drafts. Their publication guard intentionally rejects publication until the required readiness flags and final review are complete.
+- Terms, Privacy, Safety and account/data-request pages describe the current beta and are published at https://project-8156903810836915343.web.app/. Their publication guard checks the reviewed operator, contact and declared service state. Public policies do not mark automated account deletion or store release as ready.
 - New chat/trade/moderation flows still require acceptance tests on two real devices.
 
 The build 6 validation recorded 194 Flutter tests, 73 backend checks and 33 local Storage-rule checks. Device logs, account exports, local verification reports and compiled APKs remain outside this repository.
@@ -74,3 +74,7 @@ Keep this repository **private**. Firebase client configuration needed to build 
 Ignored paths also exclude dependency caches, generated builds, local backups, test-account/device reports, design drafts and an unrelated project in the same workspace. Do not bypass these exclusions when committing. Configure deployment tools deliberately: uploading code to GitHub does not deploy the app or change Firebase billing.
 
 The Git history begins with the current verified baseline. Commit and push future changes explicitly; local files are not backed up to GitHub until pushed.
+
+## Changes after build 6
+
+The current source keeps an unfinished listing while switching app tabs, clears it after a successful local publication, and separates drafts when the signed-in account changes. It does not promise to restore an unsubmitted draft after the app process closes. New listings require explicit category, condition, age, cleaning and meeting-station choices; hygiene items require an unopened confirmation. English administrator metadata and action labels are translated. These changes have not yet been installed on the phones or packaged into a new APK.

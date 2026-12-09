@@ -369,6 +369,32 @@ class AppText {
 }
 
 const kUiCopy = <String, (String, String)>{
+  'Firebase 初始化：連線中': (
+    'Firebase initialization: connecting',
+    'Firebase 初始化：连接中'
+  ),
+  'Firebase 初始化：失敗': ('Firebase initialization: failed', 'Firebase 初始化：失败'),
+  'Auth：失敗': ('Auth: failed', 'Auth：失败'),
+  'Auth：OK': ('Auth: OK', 'Auth：OK'),
+  'Firestore 帳戶寫入/讀取：OK': (
+    'Firestore account write/read: OK',
+    'Firestore 账户写入/读取：OK'
+  ),
+  'Firestore 帳戶寫入/讀取：失敗': (
+    'Firestore account write/read: failed',
+    'Firestore 账户写入/读取：失败'
+  ),
+  'Firestore 刊登讀取：OK': ('Firestore listing read: OK', 'Firestore 刊登读取：OK'),
+  'Firestore 刊登讀取：失敗': ('Firestore listing read: failed', 'Firestore 刊登读取：失败'),
+  'Storage：未登入未測試': (
+    'Storage: not tested; sign-in required',
+    'Storage：未登录，未测试'
+  ),
+  'Storage 相片上載：OK': ('Storage photo upload: OK', 'Storage 照片上传：OK'),
+  'Storage 相片上載：未啟用或未授權': (
+    'Storage photo upload: unavailable or unauthorized',
+    'Storage 照片上传：未启用或未授权'
+  ),
   '相片': ('Photo', '照片'),
   'Photo': ('Photo', '照片'),
   '照片': ('Photo', '照片'),
@@ -4623,6 +4649,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   static const _accountStorageKey = '1212_account_v1';
 
   int _index = 0;
+  int _publishDraftGeneration = 0;
   bool _largePhotos = true;
   List<BabyItem> _legacyItems = [];
   late final AppState _appState = widget.initialState ?? AppState();
@@ -7261,12 +7288,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         onShowSwap: () {},
       ),
       PublishPage(
+        key: ValueKey(
+            'publish-${_appState.currentUserId}-$_publishDraftGeneration'),
         language: _appState.language,
         canUseFreeBoost: _appState.canUseFreeBoost,
         boostCredits:
             _appState.freeBoostListingId == null ? 0 : _appState.boostCredits,
         onPreview: (draft) {
           if (!_requireSignIn()) return;
+          final draftOwnerId = _appState.currentUserId;
           BabyItem? createdItem;
           _push(
             context,
@@ -7275,10 +7305,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               draft: draft,
               onPublish: () async {
                 try {
+                  if (!_requireSignIn() ||
+                      _appState.currentUserId != draftOwnerId) {
+                    throw StateError('Draft account changed');
+                  }
                   final item = createdItem ??= _appState.addListing(draft);
                   if (!context.mounted) return;
                   setState(() => _index = 0);
                   await _saveItems();
+                  if (mounted) setState(() => _publishDraftGeneration++);
                   _saveItemToCloud(item);
                   if (!context.mounted) return;
                   Navigator.of(context).pushReplacement(
@@ -7489,6 +7524,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _push(
               context,
               LegalPage(
+                  documentId: 'terms',
                   language: _appState.language,
                   title: document.title,
                   sections: document.sections));
@@ -7498,6 +7534,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _push(
               context,
               LegalPage(
+                  documentId: 'privacy',
                   language: _appState.language,
                   title: document.title,
                   sections: document.sections));
@@ -7507,6 +7544,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _push(
               context,
               LegalPage(
+                  documentId: 'safety',
                   language: _appState.language,
                   title: document.title,
                   sections: document.sections));
@@ -7557,11 +7595,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     ];
 
     return Scaffold(
-      body: SoftBackground(child: pages[_index]),
+      body: SoftBackground(
+          child: Stack(fit: StackFit.expand, children: [
+        Offstage(
+            offstage: _index != 2,
+            child: TickerMode(enabled: _index == 2, child: pages[2])),
+        if (_index != 2) pages[_index],
+      ])),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (value) {
           if ((value == 2 || value == 3) && !_requireSignIn()) return;
+          FocusScope.of(context).unfocus();
           setState(() => _index = value);
         },
         backgroundColor: Colors.white,
@@ -8542,13 +8587,14 @@ class PublishPage extends StatefulWidget {
 }
 
 class _PublishPageState extends State<PublishPage> {
-  String _category = '玩具';
+  String _category = '';
   String _tradeType = '免費送贈';
-  String _condition = '九成新';
+  String _condition = '';
   String _handover = '面交';
-  List<String> _meetingStations = ['太古'];
-  String _ageRange = '18-24 個月';
-  String _cleanliness = '已清潔';
+  List<String> _meetingStations = [];
+  String _ageRange = '';
+  String _cleanliness = '';
+  bool _hygieneConfirmed = false;
   String _swapWishCategory = '玩具';
   bool _isBoosted = false;
   bool _smartSuggestionApplied = false;
@@ -8626,6 +8672,43 @@ class _PublishPageState extends State<PublishPage> {
       _condition = '全新未拆';
       _cleanliness = '全新未拆';
     }
+  }
+
+  Future<void> _discardDraft() async {
+    final t = AppText(widget.language);
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+                title: Text(t('清除未刊登草稿？', 'Discard this draft?', '清除未发布草稿？')),
+                content: Text(t(
+                    '未刊登嘅文字同相片選擇會清空。',
+                    'This clears the unpublished text and selected photos.',
+                    '未发布的文字和照片选择会清空。')),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(c, false),
+                      child: Text(t('繼續編輯', 'Keep editing', '继续编辑'))),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(c, true),
+                      child: Text(t('清除草稿', 'Discard draft', '清除草稿'))),
+                ]));
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _titleController.clear();
+      _priceController.clear();
+      _descriptionController.clear();
+      _swapWishController.clear();
+      _photos.clear();
+      _category = _condition = _ageRange = _cleanliness = '';
+      _tradeType = '免費送贈';
+      _handover = '面交';
+      _meetingStations = [];
+      _swapWishCategory = '玩具';
+      _isBoosted = _hygieneConfirmed = _smartSuggestionApplied = false;
+      _photoSuggestion = null;
+      _recognizedText = '';
+      _photoRecognitionStatus = null;
+    });
   }
 
   Future<void> _pickPhoto() async {
@@ -8756,6 +8839,8 @@ class _PublishPageState extends State<PublishPage> {
           t('請先加入至少 1 張相片', 'Please add at least 1 photo', '请先加入至少 1 张相片');
     } else if (_titleController.text.trim().isEmpty) {
       message = t('請填寫標題', 'Please enter a title', '请填写标题');
+    } else if (!kCategories.contains(_category)) {
+      message = t('請選擇物品類別', 'Please choose a category', '请选择物品类别');
     } else if (_tradeType == '出售' &&
         ((int.tryParse(_priceController.text.trim()) ?? 0) <= 0)) {
       message = t('請填寫有效價錢', 'Please enter a valid price', '请填写有效价钱');
@@ -8763,6 +8848,18 @@ class _PublishPageState extends State<PublishPage> {
         _swapWishController.text.trim().isEmpty) {
       message =
           t('請填寫想換取嘅物品', 'Please enter what you want to swap for', '请填写想换取的物品');
+    } else if (_condition.isEmpty) {
+      message = t('請確認物品狀況', 'Please confirm the item condition', '请确认物品状况');
+    } else if (!kAgeRanges.contains(_ageRange)) {
+      message = t('請確認適合年齡', 'Please confirm the suitable age', '请确认适合年龄');
+    } else if (_cleanliness.isEmpty) {
+      message = t('請確認清潔狀態', 'Please confirm the cleanliness', '请确认清洁状态');
+    } else if (_isHygieneCategory && !_hygieneConfirmed && !_isEditing) {
+      message = t('請確認衛生用品全新未拆',
+          'Please confirm the hygiene item is new and unopened', '请确认卫生用品全新未拆');
+    } else if (_handover == '面交' && _meetingStations.isEmpty) {
+      message = t('請選擇至少一個交收站', 'Please choose at least one meeting station',
+          '请选择至少一个交收车站');
     } else if (_descriptionController.text.trim().isEmpty) {
       message = t('請簡單描述物品情況', 'Please describe the item briefly', '请简单描述物品情况');
     }
@@ -8781,7 +8878,17 @@ class _PublishPageState extends State<PublishPage> {
         if (_isEditing)
           PageHeader(title: t('編輯刊登', 'Edit listing', '编辑刊登'))
         else
-          SectionTitle(t('刊登物品', 'Post item', '刊登物品')),
+          Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                SectionTitle(t('刊登物品', 'Post item', '刊登物品')),
+                TextButton(
+                    onPressed: _recognizingPhoto ? null : _discardDraft,
+                    child: Text(t('清除草稿', 'Discard draft', '清除草稿'))),
+              ]),
         const SizedBox(height: 6),
         Text(
             t(
@@ -8861,11 +8968,23 @@ class _PublishPageState extends State<PublishPage> {
           value: _category,
           values: kCategories,
           onChanged: (value) => setState(() {
+            if (_isHygieneCategory && !kHygieneCategories.contains(value)) {
+              _condition = _cleanliness = '';
+            }
             _category = value;
+            _hygieneConfirmed = false;
             _syncHygieneRule();
           }),
         ),
         if (_isHygieneCategory) HygieneNotice(language: widget.language),
+        if (_isHygieneCategory && !_isEditing)
+          CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _hygieneConfirmed,
+              onChanged: (value) =>
+                  setState(() => _hygieneConfirmed = value == true),
+              title: Text(t('我確認物品全新未拆',
+                  'I confirm this item is new and unopened', '我确认物品全新未拆'))),
         SegmentedField(
           language: widget.language,
           label: t('方式 *', 'Type *', '方式 *'),
@@ -10896,7 +11015,7 @@ class _CloudHealthPageState extends State<CloudHealthPage> {
                         : AppColors.red),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(result,
+                  child: Text(t.value(result),
                       style: const TextStyle(fontWeight: FontWeight.w700)),
                 ),
               ],
@@ -11116,7 +11235,8 @@ class AdminReportsPage extends StatelessWidget {
                           style: const TextStyle(
                               fontWeight: FontWeight.w800, fontSize: 16)),
                       const SizedBox(height: 4),
-                      Text('${item.statusLabel} · ${item.meta}',
+                      Text(
+                          '${t.value(item.statusLabel)} · ${item.meta.split(' · ').map(t.value).join(' · ')}',
                           style: const TextStyle(
                               color: AppColors.muted, fontSize: 13)),
                       const SizedBox(height: 4),
@@ -11266,8 +11386,8 @@ class AdminReportsPage extends StatelessWidget {
                           ),
                           label: Text(
                             blockedUserIds.contains(item?.ownerUserId)
-                                ? '解除刊登者停權'
-                                : '停權刊登者',
+                                ? t('解除刊登者停權', 'Unrestrict owner', '解除发布者停权')
+                                : t('停權刊登者', 'Restrict owner', '限制发布者'),
                           ),
                         ),
                       ),
@@ -11741,11 +11861,13 @@ class _AdminStat extends StatelessWidget {
 class LegalPage extends StatelessWidget {
   const LegalPage(
       {required this.language,
+      required this.documentId,
       required this.title,
       required this.sections,
       super.key});
 
   final String language;
+  final String documentId;
   final String title;
   final List<String> sections;
 
@@ -11788,12 +11910,29 @@ class LegalPage extends StatelessWidget {
                       '聯絡客服／資料申請', 'Support / privacy request', '联系客服／资料申请'))),
               Text(
                 AppText(language)(
-                  '文件版本：$legalRevision。公開版本仍待最終覆核。',
-                  'Document version: $legalRevision. The public version awaits final review.',
-                  '文件版本：$legalRevision。公开版本仍待最终审核。',
+                  '文件版本：$legalRevision',
+                  'Document version: $legalRevision',
+                  '文件版本：$legalRevision',
                 ),
                 style: const TextStyle(color: AppColors.muted, fontSize: 13),
               ),
+              const SizedBox(height: 8),
+              SelectableText(legalDocumentUrl(documentId, language),
+                  style:
+                      const TextStyle(fontSize: 14, color: AppColors.action)),
+              TextButton.icon(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(
+                        text: legalDocumentUrl(documentId, language)));
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content: Text(AppText(language)(
+                              '公開連結已複製', 'Public link copied', '公开链接已复制'))));
+                    }
+                  },
+                  icon: const Icon(Icons.copy),
+                  label: Text(AppText(language)(
+                      '複製公開連結', 'Copy public link', '复制公开链接'))),
             ],
           ),
         ),
@@ -11849,7 +11988,7 @@ class FavoritesPage extends StatelessWidget {
               photoPath: item.primaryPhotoPath,
               dense: true,
               trailing: IconButton(
-                tooltip: '取消收藏',
+                tooltip: t('取消收藏', 'Remove from favorites', '取消收藏'),
                 icon: const Icon(Icons.favorite, color: AppColors.action),
                 onPressed: () => onToggleFavorite(item),
               ),
@@ -14499,7 +14638,10 @@ class ChoiceSelectionField extends StatelessWidget {
                   const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
               title: Text(label,
                   style: const TextStyle(fontSize: 13, color: AppColors.muted)),
-              subtitle: Text(t.value(value),
+              subtitle: Text(
+                  value.isEmpty
+                      ? t('請選擇', 'Please select', '请选择')
+                      : t.value(value),
                   style: const TextStyle(
                       fontSize: 16, color: AppColors.ink, height: 1.5)),
               trailing: const Icon(Icons.keyboard_arrow_down),
@@ -14754,7 +14896,7 @@ class ConditionSelector extends StatelessWidget {
         label: AppText(language)('物品狀況 *', 'Condition *', '物品状况 *'),
         value: value,
         values: lockedToNew
-            ? const ['全新未拆', '全新未用（無包裝）']
+            ? const ['全新未拆']
             : const ['全新未拆', '全新未用（無包裝）', '九成新', '七成新或以下'],
         onChanged: onChanged,
       );
@@ -16325,7 +16467,10 @@ class MultiStationSelector extends StatelessWidget {
                     style:
                         const TextStyle(fontSize: 14, color: AppColors.muted)),
                 const SizedBox(height: 6),
-                Text(value.map((v) => t.value('$v站')).join(' / '),
+                Text(
+                    value.isEmpty
+                        ? t('請選擇交收站', 'Choose meeting stations', '请选择交收车站')
+                        : value.map((v) => t.value('$v站')).join(' / '),
                     style: const TextStyle(fontSize: 17)),
               ])),
           const Icon(Icons.expand_more)

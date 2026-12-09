@@ -64,7 +64,8 @@ void main() {
         expect(text, isNot(contains('operator is awaiting confirmation')));
       }
     }
-    expect(config['publishReady'], false);
+    expect(legalPublicationReady(config), true);
+    expect(legalStoreReleaseReady(config), false);
     expect(config['accountDeletionReady'], false);
   });
   test('a failed push cleanup never prevents sign-out, cache or file cleanup',
