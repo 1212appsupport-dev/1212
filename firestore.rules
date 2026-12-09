@@ -1,0 +1,885 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function ownsUserDoc(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    function isOwnerAdmin() {
+      return signedIn() && (
+        (request.auth.token.get('email', '') == 'jtccheung5@gmail.com'
+          && request.auth.token.get('email_verified', false) == true
+          && request.auth.token.firebase.sign_in_provider == 'google.com')
+        || (request.auth.token.get('phone_number', '') == '+85269274083'
+          && request.auth.token.firebase.sign_in_provider == 'phone'));
+    }
+
+    function isAdmin() {
+      return signedIn() && (isOwnerAdmin()
+        || (exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid))
+          && get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('role', '') == 'admin'
+          && get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.get('managedByOwner', false) == true));
+    }
+
+    function activeUser() {
+      return signedIn() && (!exists(/databases/$(database)/documents/admin/blockedUsers)
+        || !(request.auth.uid in get(/databases/$(database)/documents/admin/blockedUsers).data.get('userIds', [])));
+    }
+
+    function peersCanMessage(a,b) {
+      return !exists(/databases/$(database)/documents/accounts/$(a)/blockedPeers/$(b))
+        && !exists(/databases/$(database)/documents/accounts/$(b)/blockedPeers/$(a));
+    }
+
+    function ownsListing() {
+      return signedIn() && resource.data.ownerUserId == request.auth.uid;
+    }
+
+    function createsOwnListing() {
+      return activeUser() && request.resource.data.ownerUserId == request.auth.uid
+        && request.resource.data.get('listingStatus', 'active') in ['active','paused','held','completed','deleted'];
+    }
+
+    function reservesBoost(data) {
+      return data.get('isBoosted', false) == true
+        && !(data.get('listingStatus', 'active') in ['completed', 'deleted']);
+    }
+
+    function validListingBoost(listingId) {
+      let account = /databases/$(database)/documents/accounts/$(request.auth.uid);
+      let listing = /databases/$(database)/documents/listings/$(listingId);
+      let before = exists(account) ? get(account).data : {};
+      let after = existsAfter(account) ? getAfter(account).data : {};
+      let wasBoosted = exists(listing) && resource.data.get('isBoosted',false) == true;
+      return request.resource.data.get('isBoosted', false) != true || (
+        ((wasBoosted && (!(resource.data.get('listingStatus','active') in ['completed','deleted'])
+            || request.resource.data.get('listingStatus','active') in ['completed','deleted']))
+          || (!wasBoosted && (
+            (before.get('freeBoostListingId',null) == null && after.get('freeBoostListingId',null) == listingId)
+            || (before.get('freeBoostListingId',null) != null && before.get('boostCredits',0) > 0
+              && after.get('boostCredits',0) == before.get('boostCredits',0) - 1))))
+        && (!reservesBoost(request.resource.data) || after.get('boostedListingId', null) == listingId));
+    }
+
+    function validAccountBoost(userId) {
+      let path = /databases/$(database)/documents/accounts/$(userId);
+      let before = exists(path) ? get(path).data : {};
+      let old = before.get('boostedListingId', null);
+      let next = request.resource.data.get('boostedListingId', null);
+      let used = before.get('freeBoostListingId', null);
+      let claim = request.resource.data.get('freeBoostListingId', null);
+      let credits = request.resource.data.get('boostCredits',0);
+      let consumesCredit = used != null && credits == before.get('boostCredits',0) - 1;
+      return credits is int && credits >= 0
+        && request.resource.data.get('boostGrantId',null) == before.get('boostGrantId',null)
+        && (credits == before.get('boostCredits',0) || (consumesCredit && next is string && next != old
+          && (!exists(/databases/$(database)/documents/listings/$(next))
+            || get(/databases/$(database)/documents/listings/$(next)).data.get('isBoosted',false) == false)
+          && getAfter(/databases/$(database)/documents/listings/$(next)).data.ownerUserId == userId
+          && reservesBoost(getAfter(/databases/$(database)/documents/listings/$(next)).data)))
+        && (claim == used || (used == null && claim is string
+          && getAfter(/databases/$(database)/documents/listings/$(claim)).data.ownerUserId == userId
+          && getAfter(/databases/$(database)/documents/listings/$(claim)).data.get('isBoosted', false) == true))
+        && (next == old || (
+          (old == null || !existsAfter(/databases/$(database)/documents/listings/$(old))
+            || !reservesBoost(getAfter(/databases/$(database)/documents/listings/$(old)).data))
+          && (next == null || (next is string && (next == claim || consumesCredit)
+            && getAfter(/databases/$(database)/documents/listings/$(next)).data.ownerUserId == userId
+            && reservesBoost(getAfter(/databases/$(database)/documents/listings/$(next)).data)))));
+    }
+
+    function validPrivateContact(userId) {
+      let path = /databases/$(database)/documents/accounts/$(userId);
+      let before = exists(path) ? get(path).data : {};
+      let data = request.resource.data;
+      return (data.get('email',null) == before.get('email',null)
+          || (request.auth.token.get('email_verified',false) == true && data.get('email',null) == request.auth.token.get('email','')))
+        && (data.get('phoneNumber',null) == before.get('phoneNumber',null)
+          || data.get('phoneNumber',null) == request.auth.token.get('phone_number',''))
+        && (data.get('lastSeenAt',null) == before.get('lastSeenAt',null) || data.lastSeenAt == request.time)
+        && data.get('savedSearches',[]) is list && data.get('savedSearches',[]).size() <= 20
+        && data.get('recentSearches',[]) is list && data.get('recentSearches',[]).size()<=10
+        && data.get('notificationPreferences',{}) is map
+        && data.get('notificationPreferences',{}).keys().hasOnly(['messages','group_messages','activity','saved_items','search_matches','push'])
+        && data.get('notificationPreferences',{}).get('messages',true) is bool
+        && data.get('notificationPreferences',{}).get('group_messages',true) is bool
+        && data.get('notificationPreferences',{}).get('activity',true) is bool
+        && data.get('notificationPreferences',{}).get('saved_items',true) is bool
+        && data.get('notificationPreferences',{}).get('search_matches',false) is bool
+        && data.get('notificationPreferences',{}).get('push',true) is bool
+        && (data.get('searchAlertsSince',null)==null || (data.searchAlertsSince is string && data.searchAlertsSince.size()<=40));
+    }
+
+    function validBoostGrant(userId) {
+      let id = request.resource.data.get('boostGrantId','');
+      let grantPath = /databases/$(database)/documents/boostGrants/$(id);
+      let grant = getAfter(grantPath).data;
+      return isAdmin() && id is string && id.size() > 0 && !exists(grantPath)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['boostCredits','boostGrantId'])
+        && grant.userId == userId && grant.amount == 1 && grant.actorUserId == request.auth.uid && grant.createdAt == request.time
+        && request.resource.data.boostCredits == resource.data.get('boostCredits',0) + 1;
+    }
+
+    function privateFollows(userId, after) {
+      let path = /databases/$(database)/documents/accounts/$(userId);
+      return after ? (existsAfter(path) ? getAfter(path).data.get('followedUserIds',[]) : [])
+        : (exists(path) ? get(path).data.get('followedUserIds',[]) : []);
+    }
+    function socialStats(userId, after) {
+      let path = /databases/$(database)/documents/publicSocialStats/$(userId);
+      return after ? (existsAfter(path) ? getAfter(path).data : {}) : (exists(path) ? get(path).data : {});
+    }
+    function validOneFollowChange(userId, before, after) {
+      let added = after.removeAll(before);
+      let removed = before.removeAll(after);
+      let target = added.size() > 0 ? added[0] : (removed.size() > 0 ? removed[0] : 'invalid');
+      return added.size() + removed.size() == 1 && target is string && target != userId
+        && target.size() > 0 && target.size() <= 128 && !target.matches('.*[/].*')
+        && (added.size() == 0 || exists(/databases/$(database)/documents/accounts/$(target)))
+        && socialStats(userId,true).get('followingCount',0) == after.size()
+        && socialStats(target,true).get('followerCount',0) == socialStats(target,false).get('followerCount',0) + (added.size() == 1 ? 1 : -1);
+    }
+    function validAccountFollow(userId) {
+      let before = privateFollows(userId,false);
+      let after = request.resource.data.get('followedUserIds',[]);
+      return after is list && after.size() == after.toSet().size()
+        && (before == after || validOneFollowChange(userId,before,after));
+    }
+    function validSocialStats(userId) {
+      let before = socialStats(userId,false);
+      let data = request.resource.data;
+      let followers = data.get('followerCount',0);
+      let following = data.get('followingCount',0);
+      let oldFollows = privateFollows(request.auth.uid,false);
+      let nextFollows = privateFollows(request.auth.uid,true);
+      return data.keys().hasOnly(['followerCount','followingCount'])
+        && followers is int && followers >= 0 && following is int && following >= 0
+        && ((userId == request.auth.uid && followers == before.get('followerCount',0) && following == nextFollows.size())
+          || (userId != request.auth.uid && following == before.get('followingCount',0)
+            && oldFollows.hasAny([userId]) != nextFollows.hasAny([userId])
+            && followers == before.get('followerCount',0) + (nextFollows.hasAny([userId]) ? 1 : -1)));
+    }
+
+    function validSwapCreation() {
+      let data = request.resource.data;
+      return data.get('swapStatus', 'pending') == 'pending'
+        && (!(data.get('isSwapOffer', false)) || (
+          data.offeredItem is string && data.offeredItem.size() > 0 && data.offeredItem.size() <= 80
+          && data.get('offeredPhotoPaths', []) is list && data.get('offeredPhotoPaths', []).size() <= 5));
+    }
+
+    function sameConversationItem() {
+      let before=resource.data.get('item',null);
+      let after=request.resource.data.get('item',null);
+      return before == after || (before is map && after is map
+        && after.diff(before).affectedKeys().hasOnly(['isFavorite','photoPaths'])
+        && !after.keys().hasAny(['isFavorite'])
+        && after.get('photoPaths',[]).hasOnly(before.get('photoPaths',[])));
+    }
+
+    function validSwapUpdate() {
+      let old = resource.data;
+      let data = request.resource.data;
+      let before = old.get('swapStatus', 'pending');
+      let after = data.get('swapStatus', 'pending');
+      return data.get('isSwapOffer', false) == old.get('isSwapOffer', false)
+        && data.get('offeredItem', null) == old.get('offeredItem', null)
+        && data.get('offeredPhotoPaths', []) == old.get('offeredPhotoPaths', [])
+        && sameConversationItem()
+        && (after == before || (old.get('isSwapOffer', false) == true
+          && old.get('isCompleted', false) == false && before == 'pending'
+          && ((request.auth.uid == old.sellerUserId && after in ['accepted', 'declined'])
+            || (request.auth.uid == old.buyerUserId && after == 'cancelled'))))
+        && (!(old.get('isSwapOffer', false)) || data.get('isCompleted', false) == false || after == 'accepted');
+    }
+
+    function isConversationMember() {
+      return signedIn()
+        && (resource.data.buyerUserId == request.auth.uid
+          || resource.data.sellerUserId == request.auth.uid);
+    }
+
+    function createsOwnConversation(conversationId) {
+      return activeUser()
+        && request.resource.data.get('isDirectChat',false) == false
+        && request.resource.data.get('priceOffer', null) == null
+        && request.resource.data.buyerUserId == request.auth.uid
+        && peersCanMessage(request.resource.data.buyerUserId,request.resource.data.sellerUserId)
+        && request.resource.data.sellerUserId != request.auth.uid
+        && request.resource.data.item.id is string
+        && get(/databases/$(database)/documents/listings/$(request.resource.data.item.id)).data.ownerUserId == request.resource.data.sellerUserId
+        && get(/databases/$(database)/documents/listings/$(request.resource.data.item.id)).data.get('listingStatus','active') == 'active' 
+        && request.resource.data.get('sellerConfirmedCompletion', false) == false
+        && request.resource.data.get('completionRequestedByBuyer', false) == false
+        && request.resource.data.get('isCompleted', false) == false
+        && request.resource.data.get('buyerRating', null) == null
+        && request.resource.data.get('sellerRating', null) == null
+        && validSwapCreation()
+        && request.resource.data.messages is list
+        && request.resource.data.messages.size() == 1
+        && validNewMessage(request.resource.data.messages[0],conversationId);
+    }
+
+    function createsDirectConversation(conversationId) {
+      let data=request.resource.data;
+      let circle=data.get('originCircleId','');
+      return activeUser() && data.get('isDirectChat',false)==true
+        && data.keys().hasOnly(['id','isDirectChat','originCircleId','buyerUserId','sellerUserId','parentName','buyerName','sellerName','tag','lastMessage','messages'])
+        && data.buyerUserId==request.auth.uid && data.sellerUserId is string && data.sellerUserId!=request.auth.uid
+        && peersCanMessage(data.buyerUserId,data.sellerUserId)
+        && (conversationId=='dm:'+string(data.buyerUserId.size())+':'+data.buyerUserId+data.sellerUserId
+          || conversationId=='dm:'+string(data.sellerUserId.size())+':'+data.sellerUserId+data.buyerUserId)
+        && circle is string && circle.size()>0 && circle.size()<=128 && !circle.matches('.*[/].*')
+        && isCircleMember(circle) && exists(/databases/$(database)/documents/parentCircles/$(circle)/members/$(data.sellerUserId))
+        && data.tag=='私訊' && data.messages is list && data.messages.size()==1 && validNewMessage(data.messages[0],conversationId);
+    }
+    function validDirectUpdate(conversationId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage','messages','buyerName','sellerName','parentName'])
+        && validMessageAppend(conversationId);
+    }
+
+    function validPrivatePhoto(path,conversationId,message) {
+      let parts=path.split('/');
+      return path is string && parts.size()==5 && parts[0]=='chat_photos'
+        && parts[1]==request.auth.uid && parts[2]==conversationId && parts[3]==message.id
+        && parts[4].matches('^[a-f0-9]{64}\\.jpg$');
+    }
+    function validPrivatePhotos(message,conversationId) {
+      let photos=message.get('photoPaths',[]);
+      let scope=/databases/$(database)/documents/chatPhotoScopes/$(conversationId);
+      return photos is list && photos.size()<=5 && (photos.size()==0 || (
+        exists(scope) && get(scope).data.buyerUserId==request.resource.data.buyerUserId
+        && get(scope).data.sellerUserId==request.resource.data.sellerUserId
+        && validPrivatePhoto(photos[0],conversationId,message)
+        && (photos.size()<2 || validPrivatePhoto(photos[1],conversationId,message))
+        && (photos.size()<3 || validPrivatePhoto(photos[2],conversationId,message))
+        && (photos.size()<4 || validPrivatePhoto(photos[3],conversationId,message))
+        && (photos.size()<5 || validPrivatePhoto(photos[4],conversationId,message))));
+    }
+    function validNewMessage(message,conversationId) {
+      return message.keys().hasOnly(['id', 'senderUserId', 'text', 'sentAt','photoPaths'])
+        && message.senderUserId == request.auth.uid
+        && message.id is string && message.id.size() > 0 && message.id.size()<=256 && !message.id.matches('.*/.*')
+        && message.text is string && (message.text.size()>0 || message.get('photoPaths',[]).size()>0)
+        && validPrivatePhotos(message,conversationId)
+        && message.text.size() <= 2000 && message.sentAt is string;
+    }
+
+    function validMessageAppend(conversationId) {
+      let old = resource.data.get('messages', []);
+      let messages = request.resource.data.messages;
+      let added = messages.removeAll(old);
+      return messages is list && messages.hasAll(old)
+        && messages.size() == old.size() + added.size()
+        && (added.size() == 0 || (added.size() == 1 && peersCanMessage(resource.data.buyerUserId,resource.data.sellerUserId) && validNewMessage(added[0],conversationId)));
+    }
+
+    function isSupportedParentCircle(circleId) {
+      return circleId in ['tai_koo', 'playgroup', 'estate']
+        || exists(/databases/$(database)/documents/parentCircles/$(circleId));
+    }
+
+    function isCircleMember(circleId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/parentCircles/$(circleId)).data.get('isClosed',false) == false;
+    }
+
+    function isCircleOwner(circleId) {
+      return activeUser() && get(/databases/$(database)/documents/parentCircles/$(circleId)).data.ownerUserId == request.auth.uid
+        && get(/databases/$(database)/documents/parentCircles/$(circleId)).data.get('isClosed',false) == false;
+    }
+    function validOwnerCircleChange(circleId) {
+      let old=resource.data;
+      let data=request.resource.data;
+      let changed=data.diff(old).affectedKeys();
+      let code=old.get('inviteCode',null);
+      return isCircleOwner(circleId) && (
+        (changed.hasOnly(['name','description']) && data.name is string && data.name.size()>=2 && data.name.size()<=40
+          && data.description is string && data.description.size()<=160)
+        || (changed.hasOnly(['ownerUserId']) && data.ownerUserId is string && data.ownerUserId!=request.auth.uid
+          && exists(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(data.ownerUserId)))
+        || (changed.hasOnly(['inviteCode']) && old.isPublic==false && data.inviteCode is string
+          && data.inviteCode.matches('^[A-Za-z0-9_-]{22}$') && data.inviteCode!=code
+          && getAfter(/databases/$(database)/documents/circleInvites/$(data.inviteCode)).data.circleId==circleId
+          && (code==null || !existsAfter(/databases/$(database)/documents/circleInvites/$(code))))
+        || (changed.hasOnly(['isClosed','isPublic','inviteCode','closedAt']) && data.isClosed==true
+          && data.isPublic==false && data.inviteCode==null && data.closedAt==request.time
+          && (code==null || !existsAfter(/databases/$(database)/documents/circleInvites/$(code))))
+        || validOwnerRemoval(circleId));
+    }
+    function validOwnerRemoval(circleId) {
+      let target=request.resource.data.get('lastRemovedUserId','');
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount','lastRemovedUserId'])
+        && target is string && target!=resource.data.ownerUserId
+        && exists(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(target))
+        && !existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(target))
+        && !existsAfter(/databases/$(database)/documents/accounts/$(target)/circleMemberships/$(circleId))
+        && !existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/subscribers/$(target))
+        && getAfter(/databases/$(database)/documents/parentCircles/$(circleId)/removedMembers/$(target)).data.removedAt==request.time
+        && request.resource.data.memberCount==resource.data.memberCount-1 && request.resource.data.memberCount>=1;
+    }
+    function ownerRemovesMember(circleId,userId) {
+      let before=get(/databases/$(database)/documents/parentCircles/$(circleId)).data;
+      let after=getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data;
+      return isCircleOwner(circleId) && userId!=before.ownerUserId && after.get('lastRemovedUserId','')==userId
+        && after.memberCount==before.memberCount-1;
+    }
+
+    function validMemberAddition(circleId, userId) {
+      let path = /databases/$(database)/documents/parentCircles/$(circleId);
+      let after = getAfter(path).data;
+      return after.get('deleting', false) == false && after.get('isClosed',false) == false
+        && !exists(/databases/$(database)/documents/parentCircles/$(circleId)/removedMembers/$(userId)) && after.memberCount is int && after.memberCount > 0
+        && after.maxMembers in [100, 1000] && after.memberCount <= after.maxMembers
+        && ((!exists(path) && after.ownerUserId == userId && after.memberCount == 1)
+          || (exists(path) && get(path).data.memberCount is int
+            && after.memberCount == get(path).data.memberCount + 1))
+        && getAfter(/databases/$(database)/documents/accounts/$(userId)/circleMemberships/$(circleId)).data.joinedAt == request.time;
+    }
+
+    function validMemberCountChange(circleId) {
+      let member = /databases/$(database)/documents/parentCircles/$(circleId)/members/$(request.auth.uid);
+      let index = /databases/$(database)/documents/accounts/$(request.auth.uid)/circleMemberships/$(circleId);
+      let count = request.resource.data.memberCount;
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount'])
+        && count is int && count >= 0 && count <= resource.data.maxMembers
+        && ((!exists(member) && existsAfter(member) && existsAfter(index)
+              && count == resource.data.memberCount + 1)
+          || (exists(member) && !existsAfter(member) && !existsAfter(index)
+              && count == resource.data.memberCount - 1));
+    }
+
+    function validCirclePhoto(path, circleId, messageId) {
+      let parts = path.split('/');
+      return parts.size() == 5 && parts[0] == 'circle_photos' && parts[1] == request.auth.uid
+        && parts[2] == circleId && parts[3] == messageId && parts[4].matches('^[a-f0-9]{64}\\.jpg$');
+    }
+    function validCirclePhotos(data, circleId, messageId) {
+      let photos = data.get('photoPaths',[]);
+      return photos is list && photos.size() <= 5
+        && (photos.size() < 1 || (photos[0] is string && validCirclePhoto(photos[0],circleId,messageId)))
+        && (photos.size() < 2 || (photos[1] is string && validCirclePhoto(photos[1],circleId,messageId)))
+        && (photos.size() < 3 || (photos[2] is string && validCirclePhoto(photos[2],circleId,messageId)))
+        && (photos.size() < 4 || (photos[3] is string && validCirclePhoto(photos[3],circleId,messageId)))
+        && (photos.size() < 5 || (photos[4] is string && validCirclePhoto(photos[4],circleId,messageId)));
+    }
+
+    function createsOwnCircleMessage(circleId,messageId) {
+      let data = request.resource.data;
+      return activeUser()
+        && data.keys().hasAll(['senderUserId', 'senderName', 'text', 'sentAt'])
+        && data.keys().hasOnly(['senderUserId', 'senderName', 'text', 'sentAt', 'listingId', 'photoPaths'])
+        && data.senderUserId == request.auth.uid
+        && data.senderName is string
+        && data.senderName.size() <= 80
+        && data.text is string
+        && (data.text.size() > 0 || data.get('photoPaths',[]).size() > 0)
+        && validCirclePhotos(data,circleId,messageId)
+        && data.text.size() <= 1000
+        && data.sentAt == request.time
+        && (!data.keys().hasAny(['listingId'])
+          || (data.listingId is string && data.listingId.size() > 0 && data.listingId.size() <= 128
+            && get(/databases/$(database)/documents/listings/$(data.listingId)).data.ownerUserId == request.auth.uid
+            && get(/databases/$(database)/documents/listings/$(data.listingId)).data.listingStatus == 'active'));
+    }
+
+    function completesLinkedTrade(listingId) {
+      let next=request.resource.data;
+      let chat=getAfter(/databases/$(database)/documents/conversations/$(next.completedConversationId)).data;
+      return activeUser() && next.diff(resource.data).affectedKeys().hasOnly(['listingStatus','completedConversationId'])
+        && next.listingStatus == 'completed' && resource.data.get('listingStatus','active') != 'blocked'
+        && resource.data.get('completedConversationId', next.completedConversationId) == next.completedConversationId
+        && chat.get('sellerConfirmedCompletion', false) == true
+        && chat.item.id == listingId && chat.sellerUserId == resource.data.ownerUserId
+        && (chat.buyerUserId == request.auth.uid || chat.sellerUserId == request.auth.uid)
+        && chat.get('isCompleted',false) == true
+        && (!chat.get('isSwapOffer',false) || chat.get('swapStatus','pending') == 'accepted');
+    }
+
+    function validBuyerReviewUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !changed.hasAny(['buyerRating', 'buyerReviewNote'])
+        || (request.auth.uid == resource.data.buyerUserId
+          && resource.data.get('buyerRating', null) == null
+          && request.resource.data.get('buyerRating', null) is int
+          && request.resource.data.buyerRating >= 0
+          && request.resource.data.buyerRating <= 5
+          && request.resource.data.get('buyerReviewNote', '').size() <= 1000
+          && resource.data.get('isCompleted', false) == true);
+    }
+
+    function validSellerReviewUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !changed.hasAny(['sellerRating', 'sellerReviewNote'])
+        || (request.auth.uid == resource.data.sellerUserId
+          && resource.data.get('sellerRating', null) == null
+          && request.resource.data.get('sellerRating', null) is int
+          && request.resource.data.sellerRating >= 0
+          && request.resource.data.sellerRating <= 5
+          && request.resource.data.get('sellerReviewNote', '').size() <= 1000
+          && resource.data.get('isCompleted', false) == true);
+    }
+
+    function validConversationUpdate(conversationId) {
+      return request.resource.data.get('isDirectChat',false) == false
+        && request.resource.data.buyerUserId == resource.data.buyerUserId
+        && request.resource.data.sellerUserId == resource.data.sellerUserId
+        && (!resource.data.get('isCompleted', false)
+          || request.resource.data.get('isCompleted', false) == true)
+        && (request.resource.data.get('sellerConfirmedCompletion', false) == resource.data.get('sellerConfirmedCompletion', false)
+          || (request.auth.uid == resource.data.sellerUserId && request.resource.data.get('sellerConfirmedCompletion', false) == true && request.resource.data.get('isCompleted', false) == true))
+        && (request.resource.data.get('isCompleted',false) == resource.data.get('isCompleted',false)
+          || (request.auth.uid == resource.data.sellerUserId && request.resource.data.get('sellerConfirmedCompletion',false) == true))
+        && (request.resource.data.get('completionRequestedByBuyer',false) == resource.data.get('completionRequestedByBuyer',false)
+          || (request.auth.uid == resource.data.buyerUserId && request.resource.data.get('completionRequestedByBuyer',false) == true
+            && resource.data.get('isCompleted',false) == false)
+          || (request.resource.data.get('completionRequestedByBuyer',false) == false
+            && resource.data.get('priceOffer',null) != request.resource.data.get('priceOffer',null)))
+        && validBuyerReviewUpdate()
+        && validSellerReviewUpdate()
+        && validMessageAppend(conversationId)
+        && validPriceOfferUpdate()
+        && (request.resource.data.get('isCompleted',false) == false
+          || resource.data.get('priceOffer',null) == null
+          || (resource.data.priceOffer.status == 'accepted'
+            && getAfter(/databases/$(database)/documents/listings/$(resource.data.item.id)).data.get('completedConversationId','') == conversationId))
+        && validSwapUpdate();
+    }
+
+    function validPriceOfferUpdate() {
+      let before = resource.data.get('priceOffer',null);
+      let after = request.resource.data.get('priceOffer',null);
+      return before == after || validPriceOfferChange(before,after);
+    }
+
+    function validPriceOfferChange(before,after) {
+      let listing = get(/databases/$(database)/documents/listings/$(resource.data.item.id)).data;
+      let oldStatus = before is map ? before.get('status','') : '';
+      let oldProposer = before is map ? before.get('proposerUserId','') : '';
+      let oldAmount = before is map ? before.get('amountCents',0) : 0;
+      let oldRevision = before is map ? before.get('revision',0) : 0;
+      return (resource.data.get('isCompleted',false) == false
+        && request.resource.data.get('isCompleted',false) == false
+        && resource.data.get('isSwapOffer',false) == false
+        && listing.ownerUserId == resource.data.sellerUserId && listing.get('tradeType','') == 'sale'
+        && after is map && after.keys().hasAll(['amountCents','proposerUserId','revision','status'])
+        && after.keys().hasOnly(['amountCents','proposerUserId','revision','status'])
+        && after.amountCents is int && after.amountCents > 0 && after.amountCents <= 100000000
+        && after.revision is int && after.revision == oldRevision + 1
+        && request.resource.data.messages.size() == resource.data.messages.size() + 1
+        && (((before == null || oldStatus in ['declined','cancelled'])
+            && request.auth.uid == resource.data.buyerUserId && after.proposerUserId == request.auth.uid
+            && after.status == 'pending' && validOfferPrice(listing,after))
+          || (oldStatus == 'pending' && oldProposer != request.auth.uid
+            && after.proposerUserId == request.auth.uid && after.status == 'pending'
+            && after.amountCents != oldAmount && validOfferPrice(listing,after))
+          || (oldStatus == 'pending' && oldProposer != request.auth.uid
+            && after.proposerUserId == oldProposer && after.amountCents == oldAmount
+            && (after.status == 'declined' || (after.status == 'accepted' && listing.listingStatus == 'active')))
+          || (after.status == 'cancelled' && after.proposerUserId == oldProposer && after.amountCents == oldAmount
+            && (oldStatus == 'accepted' || (oldStatus == 'pending' && oldProposer == request.auth.uid)))));
+    }
+
+    function validOfferPrice(listing, offer) {
+      return listing.get('listingStatus','active') == 'active'
+        && listing.get('price',0) is int && offer.amountCents <= listing.price * 100;
+    }
+
+    function noticeConversation(data) {
+      let path=data.targetId.matches('^dm:.*')?'directConversations':'conversations';
+      return get(/databases/$(database)/documents/$(path)/$(data.targetId)).data;
+    }
+    function validChatNotice(data) {
+      let c=noticeConversation(data);
+      let member=request.auth.uid in [c.buyerUserId,c.sellerUserId];
+      let messages=c.get('messages',[]);
+      let index=data.source.get('messageIndex',-1);
+      return member && (data.kind=='message'
+        ? (index is int && index>=0 && index<messages.size()
+            ? messages[index].id==data.source.messageId && messages[index].senderUserId!=request.auth.uid && data.source.actorUserId==messages[index].senderUserId && data.text==messages[index].text
+            : false)
+        : data.kind=='review'
+          ? data.source.actorUserId==(request.auth.uid==c.buyerUserId?c.sellerUserId:c.buyerUserId) && c.get('isCompleted',false)==true && c.get(request.auth.uid==c.buyerUserId?'buyerRating':'sellerRating',null)==null && data.text==c.item.title
+          : data.source.actorUserId==(request.auth.uid==c.buyerUserId?c.sellerUserId:c.buyerUserId) && c.get('isSwapOffer',false)==true && data.source.status==c.swapStatus && c.swapStatus in ['accepted','declined','cancelled']
+            && request.auth.uid==(c.swapStatus=='cancelled'?c.sellerUserId:c.buyerUserId) && data.text==c.item.title);
+    }
+
+    function validCircleNotice(data) {
+      let m=get(/databases/$(database)/documents/parentCircles/$(data.targetId)/messages/$(data.source.messageId)).data;
+      return isCircleMember(data.targetId) && m.senderUserId!=request.auth.uid && data.source.actorUserId==m.senderUserId && data.text==m.text;
+    }
+    function validListingNotice(data,userId) {
+      let item=get(/databases/$(database)/documents/listings/$(data.targetId)).data;
+      let account=get(/databases/$(database)/documents/accounts/$(userId)).data;
+      return data.text==item.title && data.source.actorUserId==item.ownerUserId && ((data.kind=='listing' && item.ownerUserId==userId && item.listingStatus==data.source.status)
+        || (data.kind=='favorite_sold' && item.ownerUserId!=userId && item.listingStatus=='completed'
+          && data.targetId in account.get('favoriteItemIds',[]) && data.source.tradeType==item.tradeType)
+        || (data.kind=='search_match' && item.ownerUserId!=userId && item.listingStatus=='active'
+          && account.get('notificationPreferences',{}).get('search_matches',false)==true
+          && account.get('savedSearches',[]).size()+account.get('recentSearches',[]).size()>0));
+    }
+    function validNotice(data,userId,noticeId) {
+      return data.keys().hasOnly(['kind','text','targetId','source','createdAt','readAt'])
+        && data.kind in ['message','circle','review','swap','listing','favorite_sold','search_match']
+        && data.text is string && data.text.size()<=2000
+        && data.targetId is string && data.targetId.size()>0 && data.targetId.size()<=300
+        && data.source is map && data.source.size()<=3
+        && data.createdAt==request.time && (data.readAt==null || data.readAt==request.time)
+        && (data.kind=='message' ? noticeId=='message:'+data.targetId+':'+data.source.messageId && validChatNotice(data)
+          : data.kind=='circle' ? noticeId=='circle:'+data.targetId+':'+data.source.messageId && validCircleNotice(data)
+          : data.kind=='review' ? noticeId=='review:'+data.targetId && validChatNotice(data)
+          : data.kind=='swap' ? noticeId=='swap:'+data.targetId+':'+data.source.status && validChatNotice(data)
+          : data.kind=='listing' ? noticeId=='listing:'+data.targetId+':'+data.source.status && validListingNotice(data,userId)
+          : data.kind=='favorite_sold' ? noticeId=='favorite_sold:'+data.targetId && validListingNotice(data,userId)
+          : noticeId=='search_match:'+data.targetId && validListingNotice(data,userId));
+    }
+
+    match /accounts/{userId} {
+      allow read: if ownsUserDoc(userId) || isAdmin();
+      allow create: if activeUser() && ownsUserDoc(userId) && validAccountBoost(userId) && validPrivateContact(userId) && validAccountFollow(userId);
+      allow update: if (activeUser() && ownsUserDoc(userId) && validAccountBoost(userId) && validPrivateContact(userId) && validAccountFollow(userId)) || validBoostGrant(userId);
+      allow delete: if false; // The verified server deletion job owns account cleanup.
+      match /notifications/{noticeId} {
+        allow read: if ownsUserDoc(userId);
+        allow create: if activeUser() && ownsUserDoc(userId) && validNotice(request.resource.data,userId,noticeId);
+        allow update: if activeUser() && ownsUserDoc(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readAt'])
+          && request.resource.data.readAt==request.time;
+        allow delete: if false;
+      }
+      match /blockedPeers/{peer} {
+        allow get: if signedIn() && (request.auth.uid==userId || request.auth.uid==peer);
+        allow list: if ownsUserDoc(userId);
+        allow create,update: if activeUser() && ownsUserDoc(userId) && peer!=userId
+          && request.resource.data.keys().hasOnly(['name','createdAt'])
+          && request.resource.data.name is string && request.resource.data.name.size()<=80
+          && request.resource.data.createdAt==request.time;
+        allow delete: if ownsUserDoc(userId);
+      }
+      match /circleMemberships/{circleId} {
+        allow read: if ownsUserDoc(userId) || isAdmin();
+        allow create: if activeUser() && ownsUserDoc(userId)
+          && request.resource.data.keys().hasOnly(['joinedAt'])
+          && request.resource.data.joinedAt == request.time
+          && getAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(userId)).data.joinedAt == request.time;
+        allow delete: if (ownsUserDoc(userId) || isAdmin() || ownerRemovesMember(circleId,userId))
+          && !existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(userId));
+        allow update: if false;
+      }
+      match /devices/{deviceId} {
+        allow read, delete: if ownsUserDoc(userId);
+        allow create, update: if ownsUserDoc(userId)
+          && request.resource.data.keys().hasOnly(['token', 'platform', 'language', 'updatedAt'])
+          && request.resource.data.token is string
+          && request.resource.data.token.size() > 0
+          && request.resource.data.token.size() <= 4096
+          && request.resource.data.platform in ['ios', 'android']
+          && request.resource.data.language in ['繁體中文', 'English', '简体中文']
+          && request.resource.data.updatedAt == request.time;
+      }
+    }
+
+    // Public reputation contains no private messages, contact details or account survey.
+    function verifiedTrade(itemId, conversationId) {
+      let chat = getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data;
+      let item = getAfter(/databases/$(database)/documents/listings/$(itemId)).data;
+      return activeUser() && chat.item.id == itemId && chat.buyerUserId != chat.sellerUserId
+        && item.ownerUserId == chat.sellerUserId && item.listingStatus in ['completed','deleted']
+        && item.completedConversationId == conversationId
+        && chat.get('isCompleted', false) == true && chat.get('sellerConfirmedCompletion', false) == true
+        && (request.auth.uid == chat.buyerUserId || request.auth.uid == chat.sellerUserId)
+        && (!chat.get('isSwapOffer', false) || chat.get('swapStatus', 'pending') == 'accepted');
+    }
+    match /publicTradeCredits/{creditId} {
+      allow read: if true;
+      allow create: if request.resource.data.keys().hasOnly(['userId','itemId','conversationId','completedAt'])
+        && verifiedTrade(request.resource.data.itemId,request.resource.data.conversationId)
+        && creditId == request.resource.data.itemId + '_' + request.resource.data.userId
+        && request.resource.data.userId in [getAfter(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.buyerUserId,getAfter(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.sellerUserId]
+        && request.resource.data.completedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+    function validPublicReview(reviewId) {
+      let data = request.resource.data;
+      let chat = getAfter(/databases/$(database)/documents/conversations/$(data.conversationId)).data;
+      let buyer = request.auth.uid == chat.buyerUserId;
+      return data.keys().hasOnly(['itemId','conversationId','authorUserId','recipientUserId','authorName','rating','note','createdAt','reply'])
+        && verifiedTrade(data.itemId,data.conversationId)
+        && data.authorUserId == request.auth.uid
+        && data.recipientUserId == (buyer ? chat.sellerUserId : chat.buyerUserId)
+        && reviewId == data.itemId + '_' + data.recipientUserId
+        && data.authorName == getAfter(/databases/$(database)/documents/publicProfiles/$(request.auth.uid)).data.name
+        && data.rating is int && data.rating >= 0 && data.rating <= 5
+        && data.note is string && data.note.size() <= 1000
+        && data.rating == (buyer ? chat.buyerRating : chat.sellerRating)
+        && data.note == (buyer ? chat.buyerReviewNote : chat.sellerReviewNote)
+        && data.createdAt == request.time && data.reply == ''
+        && existsAfter(/databases/$(database)/documents/publicTradeCredits/$(data.itemId + '_' + data.recipientUserId));
+    }
+    match /publicReviews/{reviewId} {
+      allow read: if true;
+      allow create: if activeUser() && validPublicReview(reviewId);
+      allow update: if isAdmin() || (activeUser() && request.auth.uid == resource.data.recipientUserId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reply'])
+        && resource.data.get('commentHidden',false) == false
+        && request.resource.data.reply is string && request.resource.data.reply.size() > 0 && request.resource.data.reply.size() <= 1000);
+      allow delete: if isAdmin();
+    }
+
+    // Only aggregate popularity is public; private follow lists and contact details stay private.
+    match /publicSocialStats/{userId} {
+      allow read: if true;
+      allow create, update: if activeUser() && validSocialStats(userId);
+      allow delete: if false;
+    }
+
+    match /publicProfiles/{userId} {
+      allow read: if true;
+      allow create, update: if activeUser() && ownsUserDoc(userId)
+        && request.resource.data.keys().hasOnly(['name','avatarUrl'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 40
+        && (request.resource.data.avatarUrl == null || (request.resource.data.avatarUrl is string && request.resource.data.avatarUrl.matches('^https://.*')));
+      allow delete: if ownsUserDoc(userId) || isAdmin();
+    }
+
+    match /listings/{listingId} {
+      allow read: if true;
+      allow create: if createsOwnListing() && validListingBoost(listingId)
+        && request.resource.data.get('publishedAt',request.time) == request.time;
+      allow update: if isAdmin() || (activeUser() && ownsListing()
+        && request.resource.data.ownerUserId == resource.data.ownerUserId
+        && resource.data.get('listingStatus', 'active') != 'blocked'
+        && request.resource.data.get('listingStatus', 'active') in ['active','paused','held','completed','deleted']
+        && request.resource.data.get('publishedAt',null) == resource.data.get('publishedAt',null)
+        && request.resource.data.get('completedConversationId', null) == resource.data.get('completedConversationId', null)
+        && validListingBoost(listingId)) || completesLinkedTrade(listingId);
+      allow delete: if isAdmin() || (activeUser() && ownsListing() && resource.data.get('completedConversationId', null) == null);
+    }
+
+    match /conversations/{conversationId} {
+      allow create: if !conversationId.matches('^dm:.*') && createsOwnConversation(conversationId);
+      allow get: if (activeUser() && (!exists(/databases/$(database)/documents/conversations/$(conversationId)) || isConversationMember())) || isAdmin();
+      allow list: if (activeUser() && isConversationMember()) || isAdmin();
+      allow delete: if isAdmin();
+      allow update: if isAdmin()
+        || (activeUser() && isConversationMember() && validConversationUpdate(conversationId));
+    }
+
+    match /directConversations/{conversationId} {
+      allow create: if createsDirectConversation(conversationId);
+      allow get: if (activeUser() && (!exists(/databases/$(database)/documents/directConversations/$(conversationId)) || isConversationMember())) || isAdmin();
+      allow list: if (activeUser() && isConversationMember()) || isAdmin();
+      allow update: if isAdmin() || (activeUser() && isConversationMember() && validDirectUpdate(conversationId));
+      allow delete: if isAdmin();
+    }
+
+    // Private group metadata, invitations and counts are validated as one membership change.
+    match /parentCircles/{circleId} {
+      allow read: if signedIn()
+        && (resource.data.isPublic == true || exists(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(request.auth.uid)) || isAdmin());
+      allow create: if activeUser()
+        && request.resource.data.keys().hasOnly(['name', 'description', 'ownerUserId', 'isPublic', 'createdAt', 'maxMembers', 'memberCount', 'inviteCode', 'isClosed'])
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 40
+        && request.resource.data.description is string && request.resource.data.description.size() <= 160
+        && request.resource.data.ownerUserId == request.auth.uid
+        && request.resource.data.get('isClosed',false)==false
+        && request.resource.data.isPublic is bool
+        && request.resource.data.maxMembers is int
+        && request.resource.data.maxMembers in [100, 1000]
+        && request.resource.data.memberCount == 1
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/accounts/$(request.auth.uid)/circleMemberships/$(circleId))
+        && ((request.resource.data.isPublic == true && request.resource.data.inviteCode == null)
+          || (request.resource.data.isPublic == false
+            && request.resource.data.inviteCode is string
+            && request.resource.data.inviteCode.matches('^[A-Za-z0-9_-]{22}$')
+            && getAfter(/databases/$(database)/documents/circleInvites/$(request.resource.data.inviteCode)).data.circleId == circleId));
+      allow update: if isAdmin() || (activeUser() && validMemberCountChange(circleId)) || validOwnerCircleChange(circleId);
+      allow delete: if isAdmin();
+    }
+
+    match /circleInvites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if activeUser()
+        && code.matches('^[A-Za-z0-9_-]{22}$')
+        && request.resource.data.keys().hasOnly(['circleId', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/parentCircles/$(request.resource.data.circleId)).data.ownerUserId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/parentCircles/$(request.resource.data.circleId)).data.isPublic == false
+        && getAfter(/databases/$(database)/documents/parentCircles/$(request.resource.data.circleId)).data.inviteCode == code;
+      allow update: if false;
+      allow delete: if isCircleOwner(resource.data.circleId)
+        && getAfter(/databases/$(database)/documents/parentCircles/$(resource.data.circleId)).data.get('inviteCode',null)!=code;
+    }
+
+    match /parentCircles/{circleId}/members/{userId} {
+      allow get: if ownsUserDoc(userId) || isAdmin() || isCircleMember(circleId);
+      allow list: if isAdmin() || isCircleOwner(circleId);
+      allow create: if activeUser() && ownsUserDoc(userId)
+        && request.resource.data.keys().hasOnly(['joinedAt', 'inviteCode'])
+        && request.resource.data.joinedAt == request.time
+        && validMemberAddition(circleId, userId)
+        && (getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data.isPublic == true
+          || getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data.ownerUserId == request.auth.uid
+          || request.resource.data.get('inviteCode', '') == getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data.inviteCode);
+      allow delete: if (ownsUserDoc(userId) || isAdmin() || ownerRemovesMember(circleId,userId))
+        && get(/databases/$(database)/documents/parentCircles/$(circleId)).data.ownerUserId != userId
+        && getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data.memberCount == get(/databases/$(database)/documents/parentCircles/$(circleId)).data.memberCount - 1
+        && !existsAfter(/databases/$(database)/documents/accounts/$(userId)/circleMemberships/$(circleId));
+      allow update: if false;
+    }
+
+    match /parentCircles/{circleId}/removedMembers/{userId} {
+      allow read: if ownsUserDoc(userId) || isCircleOwner(circleId);
+      allow create: if ownerRemovesMember(circleId,userId)
+        && request.resource.data.keys().hasOnly(['removedAt']) && request.resource.data.removedAt==request.time
+        && !existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(userId));
+      allow delete: if isCircleOwner(circleId);
+      allow update: if false;
+    }
+
+    match /parentCircles/{circleId}/messages/{messageId} {
+      allow read: if isAdmin() || isCircleMember(circleId);
+      allow create: if isSupportedParentCircle(circleId) && isCircleMember(circleId)
+        && createsOwnCircleMessage(circleId,messageId);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /parentCircles/{circleId}/subscribers/{userId} {
+      allow read: if ownsUserDoc(userId);
+      allow delete: if ownsUserDoc(userId) || (ownerRemovesMember(circleId,userId) && !existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(userId)));
+      allow create, update: if activeUser() && ownsUserDoc(userId) && getAfter(/databases/$(database)/documents/parentCircles/$(circleId)).data.get('isClosed',false)==false && existsAfter(/databases/$(database)/documents/parentCircles/$(circleId)/members/$(userId))
+        && request.resource.data.keys().hasOnly(['enabled', 'updatedAt'])
+        && request.resource.data.enabled is bool
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validPhotoScope(conversationId) {
+      let d=request.resource.data;
+      let chat=/databases/$(database)/documents/conversations/$(conversationId);
+      let direct=/databases/$(database)/documents/directConversations/$(conversationId);
+      return d.keys().hasOnly(['buyerUserId','sellerUserId','isDirectChat','originCircleId','listingId'])
+        && d.buyerUserId is string && d.sellerUserId is string && d.buyerUserId!=d.sellerUserId
+        && (request.auth.uid==d.buyerUserId || request.auth.uid==d.sellerUserId)
+        && peersCanMessage(d.buyerUserId,d.sellerUserId) && d.isDirectChat is bool
+        && d.originCircleId is string && d.listingId is string
+        && (d.isDirectChat ? (
+          (conversationId=='dm:'+string(d.buyerUserId.size())+':'+d.buyerUserId+d.sellerUserId
+            || conversationId=='dm:'+string(d.sellerUserId.size())+':'+d.sellerUserId+d.buyerUserId)
+          && (exists(direct) ? get(direct).data.buyerUserId==d.buyerUserId && get(direct).data.sellerUserId==d.sellerUserId
+            : request.auth.uid==d.buyerUserId && isCircleMember(d.originCircleId)
+              && exists(/databases/$(database)/documents/parentCircles/$(d.originCircleId)/members/$(d.sellerUserId))))
+          : !conversationId.matches('^dm:.*') && (exists(chat)
+            ? get(chat).data.buyerUserId==d.buyerUserId && get(chat).data.sellerUserId==d.sellerUserId
+            : request.auth.uid==d.buyerUserId && get(/databases/$(database)/documents/listings/$(d.listingId)).data.ownerUserId==d.sellerUserId
+              && get(/databases/$(database)/documents/listings/$(d.listingId)).data.listingStatus=='active'));
+    }
+    match /chatPhotoScopes/{conversationId} {
+      allow get: if activeUser() && (!exists(/databases/$(database)/documents/chatPhotoScopes/$(conversationId))
+        || request.auth.uid in [resource.data.buyerUserId,resource.data.sellerUserId]);
+      allow list: if false;
+      allow create: if activeUser() && validPhotoScope(conversationId);
+      allow update,delete: if false;
+    }
+
+    function validReportedSource(d) {
+      let path=d.scope=='parentCircles'
+        ? /databases/$(database)/documents/parentCircles/$(d.sourceId)/messages/$(d.messageId)
+        : d.scope=='directConversations' ? /databases/$(database)/documents/directConversations/$(d.sourceId)
+        : /databases/$(database)/documents/conversations/$(d.sourceId);
+      let source=get(path).data;
+      let message=d.scope=='parentCircles' ? source : source.messages[d.messageIndex];
+      return (d.scope=='parentCircles' ? isCircleMember(d.sourceId)
+        : request.auth.uid in [source.buyerUserId,source.sellerUserId] && message.id==d.messageId)
+        && message.senderUserId==d.targetUserId && d.text==message.text && d.photoPaths==message.get('photoPaths',[]);
+    }
+    match /chatReports/{reportId} {
+      allow create: if activeUser()
+        && request.resource.data.keys().hasOnly(['reporterUserId','targetUserId','scope','sourceId','messageId','messageIndex','text','photoPaths','reason','status','createdAt'])
+        && request.resource.data.reporterUserId==request.auth.uid
+        && request.resource.data.targetUserId is string && request.resource.data.targetUserId!=request.auth.uid
+        && request.resource.data.reason is string && request.resource.data.reason.size()>=3 && request.resource.data.reason.size()<=1000
+        && request.resource.data.status=='pending' && request.resource.data.createdAt==request.time
+        && request.resource.data.sourceId is string && request.resource.data.sourceId.size()<=300
+        && request.resource.data.messageId is string && request.resource.data.messageId.size()<=256
+        && request.resource.data.messageIndex is int
+        && request.resource.data.scope in ['user','conversations','directConversations','parentCircles']
+        && (request.resource.data.scope=='user' ? request.resource.data.text=='' && request.resource.data.photoPaths==[]
+          && exists(/databases/$(database)/documents/publicProfiles/$(request.resource.data.targetUserId))
+          : validReportedSource(request.resource.data));
+      allow get: if isAdmin() || (activeUser() && (!exists(/databases/$(database)/documents/chatReports/$(reportId)) || resource.data.reporterUserId==request.auth.uid));
+      allow list: if isAdmin();
+      allow update: if isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','reviewedBy','reviewedAt'])
+        && request.resource.data.status in ['reviewed','dismissed','restricted'] && request.resource.data.reviewedBy==request.auth.uid
+        && request.resource.data.reviewedAt==request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /reports/{reportId} {
+      allow create: if activeUser()
+        && request.resource.data.keys().hasAll(['id','itemId','reporterUserId','reason','createdAt'])
+        && request.resource.data.keys().hasOnly(['id','itemId','reporterUserId','reason','createdAt','targetType','reviewId'])
+        && request.resource.data.id == reportId
+        && request.resource.data.reporterUserId == request.auth.uid
+        && request.resource.data.reason is string && request.resource.data.reason.size() > 0 && request.resource.data.reason.size() <= 1000
+        && request.resource.data.createdAt is string
+        && ((request.resource.data.get('targetType','listing') == 'listing' && exists(/databases/$(database)/documents/listings/$(request.resource.data.itemId)))
+          || (request.resource.data.get('targetType','listing') == 'review'
+            && get(/databases/$(database)/documents/publicReviews/$(request.resource.data.reviewId)).data.itemId == request.resource.data.itemId));
+      allow get: if isAdmin() || (activeUser() && (!exists(/databases/$(database)/documents/reports/$(reportId)) || resource.data.reporterUserId == request.auth.uid));
+      allow list, update, delete: if isAdmin();
+    }
+    match /reviewModeration/{reviewId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /admin/{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    match /adminUsers/{userId} {
+      allow read: if ownsUserDoc(userId) || isOwnerAdmin();
+      allow create, update: if isOwnerAdmin()
+        && exists(/databases/$(database)/documents/accounts/$(userId))
+        && request.resource.data.keys().hasOnly(['role','managedByOwner','grantedBy','grantedAt'])
+        && request.resource.data.role == 'admin' && request.resource.data.managedByOwner == true
+        && request.resource.data.grantedBy == request.auth.uid && request.resource.data.grantedAt == request.time;
+      allow delete: if isOwnerAdmin();
+    }
+
+    match /boostGrants/{grantId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['userId','amount','actorUserId','createdAt'])
+        && request.resource.data.actorUserId == request.auth.uid
+        && request.resource.data.amount == 1 && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/accounts/$(request.resource.data.userId)).data.boostGrantId == grantId
+        && getAfter(/databases/$(database)/documents/accounts/$(request.resource.data.userId)).data.boostCredits == get(/databases/$(database)/documents/accounts/$(request.resource.data.userId)).data.get('boostCredits',0) + 1;
+      allow update, delete: if false;
+    }
+
+    match /userStatus/{userId} {
+      allow read: if ownsUserDoc(userId) || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /adminAudit/{entryId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.actorUserId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

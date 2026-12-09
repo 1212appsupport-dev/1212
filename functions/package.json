@@ -1,0 +1,20 @@
+{
+  "name": "1212-backend",
+  "private": true,
+  "main": "index.js",
+  "engines": { "node": "22" },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:rules": "node --test test/firestore.integration.js",
+    "test:delivery": "node --test test/delivery.integration.js",
+    "test:circles": "node --test test/circle.integration.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^14.5.1",
+    "firebase-functions": "^7.4.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.4.0"
+  }
+}

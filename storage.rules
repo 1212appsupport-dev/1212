@@ -1,0 +1,67 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function circleMember(circleId) {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/parentCircles/$(circleId)/members/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/parentCircles/$(circleId)).data.get('isClosed',false)==false;
+    }
+    function activeUser() {
+      return request.auth != null && (!firestore.exists(/databases/(default)/documents/admin/blockedUsers)
+        || !(request.auth.uid in firestore.get(/databases/(default)/documents/admin/blockedUsers).data.get('userIds',[])));
+    }
+    function photoAdmin() {
+      return request.auth!=null && (
+        (request.auth.token.get('email','')=='jtccheung5@gmail.com' && request.auth.token.get('email_verified',false)==true
+          && request.auth.token.firebase.sign_in_provider=='google.com')
+        || (request.auth.token.get('phone_number','')=='+85269274083' && request.auth.token.firebase.sign_in_provider=='phone')
+        || (firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid))
+          && firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('role','')=='admin'
+          && firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('managedByOwner',false)==true));
+    }
+    function privatePhotoMember(chatId) {
+      let scope=firestore.get(/databases/(default)/documents/chatPhotoScopes/$(chatId)).data;
+      return request.auth!=null && request.auth.uid in [scope.buyerUserId,scope.sellerUserId];
+    }
+    function privatePhotoMessaging(chatId) {
+      let scope=firestore.get(/databases/(default)/documents/chatPhotoScopes/$(chatId)).data;
+      return !firestore.exists(/databases/(default)/documents/accounts/$(scope.buyerUserId)/blockedPeers/$(scope.sellerUserId))
+        && !firestore.exists(/databases/(default)/documents/accounts/$(scope.sellerUserId)/blockedPeers/$(scope.buyerUserId));
+    }
+    match /chat_photos/{userId}/{chatId}/{messageId}/{fileName} {
+      allow read: if (privatePhotoMember(chatId) && activeUser()) || photoAdmin();
+      allow create: if privatePhotoMember(chatId) && privatePhotoMessaging(chatId) && activeUser() && request.auth.uid==userId
+        && messageId.size()>0 && messageId.size()<=256 && fileName.matches('^[a-f0-9]{64}\\.jpg$')
+        && request.resource.size>0 && request.resource.size<10*1024*1024 && request.resource.contentType=='image/jpeg';
+      allow update,delete: if false;
+    }
+
+    match /circle_photos/{userId}/{circleId}/{messageId}/{fileName} {
+      allow read: if circleMember(circleId) || photoAdmin();
+      allow create: if circleMember(circleId) && activeUser() && request.auth.uid == userId
+        && fileName.matches('^[a-f0-9]{64}\\.jpg$')
+        && request.resource.size > 0 && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType == 'image/jpeg';
+      // Uploaded message images are immutable; retries use the same content-hash path.
+      allow update, delete: if false;
+    }
+
+    match /listing_photos/{userId}/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    match /profile_photos/{userId}/{fileName} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+  }
+}

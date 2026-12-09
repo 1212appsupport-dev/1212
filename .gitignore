@@ -1,0 +1,91 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+**/node_modules/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+/ios/RunnerPersonal.xcodeproj/
+/ios/RunnerPersonal.xcworkspace/
+
+# Local verification data, customer/account exports and build deliverables
+/output/
+/backups/
+/tmp/
+/dist/
+/releases/
+*.apk
+*.aab
+*.ipa
+*.xcarchive
+*.dSYM/
+
+# Signing credentials and service-account secrets stay on this Mac
+.env
+.env.*
+!.env.example
+**/key.properties
+**/local.properties
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.p8
+**/*.pem
+**/*.key
+**/*.mobileprovision
+**/*service-account*.json
+**/*service_account*.json
+**/*serviceAccount*.json
+**/*-firebase-adminsdk-*.json
+**/credentials.json
+**/application_default_credentials.json
+
+# Design drafts, simulator screenshots and a separate unrelated project
+/assets/brand/icon_concepts/
+/assets/brand/1212_simulator_*.png
+/winter-drinks-display/
+
+# Local operational reports can contain device IDs and test-account details
+/CURRENT_STATUS_*.md
+/PROGRESS_REPORT.md
+/TWO_ACCOUNT_TEST_REPORT.md
+/FRIEND_TEST_CHECKLIST.md

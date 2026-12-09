@@ -1,0 +1,51 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "project-8156903810836915343",
+          "appId": "1:2549191350:android:a96a26b9fbd08b52ba8c17",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "ios": {
+        "default": {
+          "projectId": "project-8156903810836915343",
+          "appId": "1:2549191350:ios:22c6d1a00b21f650ba8c17",
+          "uploadDebugSymbols": false,
+          "fileOutput": "ios/Runner/GoogleService-Info.plist"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "project-8156903810836915343",
+          "configurations": {
+            "android": "1:2549191350:android:a96a26b9fbd08b52ba8c17",
+            "ios": "1:2549191350:ios:22c6d1a00b21f650ba8c17"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "functions": [{
+    "source": "functions", "codebase": "default",
+    "ignore": ["node_modules", "test", "*.log"]
+  }],
+  "emulators": {
+    "firestore": {"port": 8080},
+    "ui": {"enabled": false},
+    "singleProjectMode": true
+  },
+  "hosting": {
+    "public": "public",
+    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+    "cleanUrls": true,
+    "predeploy": ["dart run tool/build_legal_pages.dart --publish"]
+  }
+}

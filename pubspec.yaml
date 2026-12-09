@@ -1,0 +1,44 @@
+name: app_1212
+description: A warm baby goods marketplace prototype for iOS and Android.
+publish_to: "none"
+version: 0.1.0+6
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  cloud_firestore: ^6.9.0
+  crypto: ^3.0.7
+  firebase_auth: ^6.6.1
+  firebase_core: 4.14.0
+  firebase_messaging: 16.7.0
+  firebase_storage: ^13.5.0
+  flutter:
+    sdk: flutter
+  google_sign_in: ^7.2.0
+  image_picker: ^1.1.2
+  path_provider: ^2.1.5
+  shared_preferences: ^2.5.5
+  sign_in_with_apple: ^7.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+dependency_overrides:
+  firebase_auth:
+    path: third_party/firebase_auth
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/logo_1212.jpeg
+    - assets/images/logo_1212_trimmed.jpeg
+    - assets/images/logo_1212_cutout.png
+    - assets/images/family_levels.jpeg
+    - assets/images/star_levels.jpeg
+    - assets/images/moon_levels.jpeg
+    - assets/images/diamond_levels.jpeg
+    - assets/images/crown_levels.jpeg
+    - assets/images/crown_single.jpeg
