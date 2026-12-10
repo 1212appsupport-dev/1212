@@ -33,6 +33,10 @@ class PushNotifications {
     if (initial != null) onOpen(initial.data);
   }
 
+  Future<AuthorizationStatus> permissionStatus() async =>
+      (await FirebaseMessaging.instance.getNotificationSettings())
+          .authorizationStatus;
+
   Future<void> register(String language) async {
     _language = language;
     if (FirebaseAuth.instance.currentUser == null ||

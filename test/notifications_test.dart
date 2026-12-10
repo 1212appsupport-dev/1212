@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:app_1212/main.dart';
 import 'package:app_1212/notification_events.dart';
 import 'package:app_1212/saved_search.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'fixtures.dart';
@@ -259,5 +260,62 @@ void main() {
     await tester.tap(find.text('Notification settings'));
     await tester.pumpAndSettle();
     expect(find.text('New search matches'), findsOneWidget);
+  });
+  testWidgets(
+      'an uncached chat notice delegates opening before marking it read',
+      (tester) async {
+    final state = AppState()..signInWith('Test', userId: 'buyer');
+    final notice = AppNotice(
+        id: 'message:chat:m1',
+        kind: 'message',
+        text: 'Hello',
+        targetId: 'chat',
+        createdAt: DateTime.now());
+    state.addNotice(notice);
+    String? openedTarget;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: NotificationsPage(
+                language: 'English',
+                appState: state,
+                onOpenConversation: (_) => fail('The chat is not cached'),
+                onOpenConversationNotice: (_, event) async {
+                  openedTarget = event.targetId;
+                },
+                onOpenListings: () {},
+                onChanged: () {}))));
+    await tester.tap(find.text('New message'));
+    await tester.pumpAndSettle();
+    expect(openedTarget, 'chat');
+    expect(state.readNoticeIds, isNot(contains(notice.id)));
+  });
+
+  testWidgets(
+      'phone notification denial shows a settings shortcut and refreshes',
+      (tester) async {
+    final state = AppState()
+      ..signInWith('Test', userId: 'buyer')
+      ..updatePushPermission(AuthorizationStatus.denied);
+    var settingsOpened = false;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: NotificationsPage(
+                language: 'English',
+                appState: state,
+                onOpenConversation: (_) {},
+                onOpenListings: () {},
+                onChanged: () {},
+                onPreferenceChanged: (_, __) {},
+                onOpenNotificationSettings: () => settingsOpened = true))));
+    await tester.tap(find.text('Notification settings'));
+    await tester.pumpAndSettle();
+    final shortcut = find.text('Open phone notification settings');
+    await tester.scrollUntilVisible(shortcut, 200);
+    expect(find.textContaining('disabled in system settings'), findsOneWidget);
+    await tester.tap(shortcut);
+    expect(settingsOpened, isTrue);
+    state.updatePushPermission(AuthorizationStatus.authorized);
+    await tester.pumpAndSettle();
+    expect(shortcut, findsNothing);
   });
 }

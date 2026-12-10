@@ -14,6 +14,26 @@ import Vision
 
   func register(with registry: FlutterPluginRegistry) {
     GeneratedPluginRegistrant.register(with: registry)
+    if let registrar = registry.registrar(forPlugin: "1212Notifications") {
+      let channel = FlutterMethodChannel(
+        name: "app_1212/notifications", binaryMessenger: registrar.messenger())
+      channel.setMethodCallHandler { call, result in
+        guard call.method == "openSettings" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        let settings: String
+        if #available(iOS 16.0, *) {
+          settings = UIApplication.openNotificationSettingsURLString
+        } else {
+          settings = UIApplication.openSettingsURLString
+        }
+        guard let url = URL(string: settings) else { result(false); return }
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { result($0) }
+        }
+      }
+    }
     if let registrar = registry.registrar(forPlugin: "1212Support") {
       let support = FlutterMethodChannel(name: "app_1212/support", binaryMessenger: registrar.messenger())
       support.setMethodCallHandler { call, result in

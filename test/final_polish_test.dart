@@ -192,6 +192,51 @@ void main() {
     expect(tester.widget<TextField>(title).controller!.text, isEmpty);
   });
 
+  testWidgets('unpublished draft restores by account and stays cleared',
+      (tester) async {
+    final title = find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.labelText == 'Title *');
+    Future<void> mountDraft(String uid) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: PublishPage(
+        language: 'English',
+        canUseFreeBoost: true,
+        draftAccountId: uid,
+        onPreview: (_) {},
+      ))));
+      await tester.pumpAndSettle();
+    }
+
+    Future<String> readTitle() async {
+      await tester.scrollUntilVisible(title, 300,
+          scrollable: find.byType(Scrollable).first);
+      return tester.widget<TextField>(title).controller!.text;
+    }
+
+    await mountDraft('account-a');
+    expect(await readTitle(), isEmpty);
+    await tester.enterText(title, 'Unpublished toy');
+    tester.testTextInput.hide();
+    await tester.pumpAndSettle();
+
+    await mountDraft('account-b');
+    expect(await readTitle(), isEmpty);
+    await mountDraft('account-a');
+    expect(find.textContaining('Your draft is restored'), findsOneWidget);
+    expect(await readTitle(), 'Unpublished toy');
+
+    await tester.scrollUntilVisible(find.text('Discard draft'), -300,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(find.text('Discard draft'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Discard draft'));
+    await tester.pumpAndSettle();
+    await mountDraft('account-a');
+    expect(await readTitle(), isEmpty);
+  });
+
   testWidgets(
       'missing suitability and cleanliness cannot be saved as confirmed details',
       (tester) async {

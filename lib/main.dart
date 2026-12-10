@@ -8,6 +8,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart'
+    show AuthorizationStatus;
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -3560,6 +3562,15 @@ List<BabyItem> recoverLegacyListings(
 }
 
 class AppState extends ChangeNotifier {
+  AuthorizationStatus? _pushPermission;
+  AuthorizationStatus? get pushPermission => _pushPermission;
+
+  void updatePushPermission(AuthorizationStatus? status) {
+    if (_pushPermission == status) return;
+    _pushPermission = status;
+    notifyListeners();
+  }
+
   AppState();
 
   final List<BabyItem> _items = [];
@@ -4845,6 +4856,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             },
             hasMore: () => _hasMoreNotifications,
             onPreferenceChanged: _changeNotificationPreference,
+            onOpenConversationNotice: _openConversationNotice,
+            onOpenNotificationSettings: _openNotificationSettings,
             onOpenConversation: (c) {
               Navigator.pop(context);
               _openChat(c);
@@ -4996,15 +5009,123 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _registerPush() async {
-    if (!_appState.isSignedIn) return;
+    final push = _pushNotifications;
+    if (!_appState.isSignedIn || push == null) return;
     try {
       if (_appState.accountProfile?.notificationPreferences['push'] == false) {
-        await _pushNotifications?.unregister();
-        return;
+        await push.unregister();
+      } else {
+        await push.register(_appState.language);
       }
-      await _pushNotifications?.register(_appState.language);
     } catch (_) {
       // Retry registration when the app next resumes.
+    } finally {
+      try {
+        final permission = await push.permissionStatus();
+        if (mounted) _appState.updatePushPermission(permission);
+      } catch (_) {
+        if (mounted) _appState.updatePushPermission(null);
+      }
+    }
+  }
+
+  Future<void> _openNotificationSettings() async {
+    try {
+      const channel = MethodChannel('app_1212/notifications');
+      if (await channel.invokeMethod<bool>('openSettings') == true) return;
+    } on PlatformException {
+      // The manual instructions below also work when Settings cannot open.
+    } on MissingPluginException {
+      // This platform has no native settings handler.
+    }
+    _showSnack(AppText(_appState.language)(
+        '請喺手機設定入面搵 1212，再開啟通知。',
+        'Go to your phone settings, find 1212, and enable notifications.',
+        '请在手机设置中找到 1212，再开启通知。'));
+  }
+
+  Future<Conversation?> _loadNotificationConversation(
+      String id, String uid) async {
+    if (id.isEmpty || id.contains('/')) return null;
+    final doc = await FirebaseFirestore.instance
+        .collection(conversationCollection(id))
+        .doc(id)
+        .get(const GetOptions(source: Source.server))
+        .timeout(const Duration(seconds: 10));
+    final data = doc.data();
+    if (data == null) return null;
+    final conversation = Conversation.fromJson(data);
+    return conversation.id == id && conversation.isMember(uid)
+        ? conversation
+        : null;
+  }
+
+  final Set<String> _openingConversationNotices = {};
+
+  Future<void> _openConversationNotice(
+      BuildContext page, AppNotice notice) async {
+    final uid = _appState.currentUserId;
+    if (!_appState.isSignedIn || !_openingConversationNotices.add(notice.id))
+      return;
+    final t = AppText(_appState.language);
+    bool canOpen() =>
+        mounted &&
+        page.mounted &&
+        ModalRoute.of(page)?.isCurrent == true &&
+        _appState.isSignedIn &&
+        _appState.currentUserId == uid;
+    void unavailable() {
+      if (canOpen())
+        _showSnack(t(
+            '呢個對話已被移除，或者你冇權限開啟。',
+            'This conversation was removed or you no longer have access.',
+            '此对话已移除，或你已无权访问。'));
+    }
+
+    try {
+      final cached = _appState.conversations
+          .where((c) => c.id == notice.targetId && c.isMember(uid))
+          .firstOrNull;
+      final conversation =
+          cached ?? await _loadNotificationConversation(notice.targetId, uid);
+      if (!canOpen()) return;
+      if (conversation == null) {
+        unavailable();
+        return;
+      }
+      if (cached == null) {
+        _appState.replaceConversations([
+          conversation,
+          ..._appState.conversations.where((c) => c.id != conversation.id)
+        ]);
+      }
+      _appState.readNotice(notice.id);
+      _notificationsChanged();
+      Navigator.of(page).pop();
+      _openChat(conversation);
+    } on FirebaseException catch (error) {
+      if (error.code == 'permission-denied' || error.code == 'not-found') {
+        unavailable();
+      } else if (canOpen()) {
+        _showSnack(t(
+            '未能載入對話，請檢查連線後再撳通知。',
+            'Could not load the conversation. Check your connection and tap again.',
+            '无法加载对话，请检查连接后再次点击通知。'));
+      }
+    } on TimeoutException {
+      if (canOpen())
+        _showSnack(t(
+            '載入對話逾時，請再撳通知重試。',
+            'Loading the conversation timed out. Tap the notification again.',
+            '加载对话超时，请再次点击通知。'));
+    } catch (_) {
+      if (canOpen())
+        _showSnack(t(
+            '未能開啟對話，請稍後再試。',
+            'Could not open the conversation. Please try again.',
+            '无法打开对话，请稍后再试。'));
+    } finally {
+      _openingConversationNotices.remove(notice.id);
     }
   }
 
@@ -5012,7 +5133,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (!mounted || !_appState.isSignedIn) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null || data['recipientUserId'] != uid) return;
-    if (data['notificationId'] is String) {
+    if (data['type'] != 'chat' && data['notificationId'] is String) {
       _appState.readNotice(data['notificationId'] as String);
     }
     if (data['type'] == 'listing') {
@@ -5053,14 +5174,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (data['type'] != 'chat') return;
     final id = data['conversationId'];
     if (id is! String || id.isEmpty || id.contains('/')) return;
+    final t = AppText(_appState.language);
+    bool sameAccount() =>
+        mounted && _appState.isSignedIn && _appState.currentUserId == uid;
+    final unavailable = t(
+        '呢個對話已被移除，或者你冇權限開啟。',
+        'This conversation was removed or you no longer have access.',
+        '此对话已移除，或你已无权访问。');
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection(conversationCollection(id))
-          .doc(id)
-          .get();
-      if (!doc.exists || !mounted || _appState.currentUserId != uid) return;
-      final conversation = Conversation.fromJson(doc.data()!);
-      if (!conversation.isMember(uid)) return;
+      final conversation = await _loadNotificationConversation(id, uid);
+      if (!sameAccount()) return;
+      if (conversation == null) {
+        _showSnack(unavailable);
+        return;
+      }
+      final noticeId = data['notificationId'];
+      if (noticeId is String) _appState.readNotice(noticeId);
       Navigator.of(context).popUntil((route) => route.isFirst);
       setState(() {
         _index = 3;
@@ -5069,25 +5198,24 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           ..._appState.conversations.where((item) => item.id != id),
         ]);
       });
-      _push(
-          context,
-          ChatPage(
-            backend: _backend,
-            language: _appState.language,
-            conversation: conversation,
-            appState: _appState,
-            onRetryMessages: _saveConversations,
-            onDecideSwap: _decideSwap,
-            onPriceOffer: _updatePriceOffer,
-            isCompleted: conversation.isCompleted,
-            onSendMessage: (message) {
-              _appState.addChatMessage(id, message);
-              _saveConversations();
-            },
-            onComplete: () => _completeAndReview(conversation),
-          ));
+      _openChat(conversation);
+    } on FirebaseException catch (error) {
+      if (!sameAccount()) return;
+      if (error.code == 'permission-denied' || error.code == 'not-found') {
+        _showSnack(unavailable);
+      } else {
+        _showSnack(t(
+            '未能載入對話，請檢查連線後重試。',
+            'Could not load the conversation. Check your connection and try again.',
+            '无法加载对话，请检查连接后重试。'));
+      }
     } catch (_) {
-      if (mounted) setState(() => _index = 3);
+      if (sameAccount()) {
+        _showSnack(t(
+            '未能開啟對話，請稍後再試。',
+            'Could not open the conversation. Please try again.',
+            '无法打开对话，请稍后再试。'));
+      }
     }
   }
 
@@ -5847,6 +5975,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           '1212_circle_photo_outbox_$uid',
           '${_conversationsStorageKey}_$uid',
           '1212_listing_outbox_$uid',
+          _listingDraftKey(uid),
           '${_followedUsersStorageKey}_$uid'
         ]) {
           await prefs.remove(key);
@@ -5865,6 +5994,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (await privatePhotos.exists()) {
           await privatePhotos.delete(recursive: true);
         }
+        final unpublished = Directory('$documents/listing_draft_photos/$uid');
+        if (await unpublished.exists())
+          await unpublished.delete(recursive: true);
         final group = Directory('$documents/circle_photos_local/$uid');
         if (await group.exists()) await group.delete(recursive: true);
         for (final path in paths.where(
@@ -7288,6 +7420,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         onShowSwap: () {},
       ),
       PublishPage(
+        draftAccountId: _appState.isSignedIn ? _appState.currentUserId : null,
         key: ValueKey(
             'publish-${_appState.currentUserId}-$_publishDraftGeneration'),
         language: _appState.language,
@@ -7311,11 +7444,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   }
                   final item = createdItem ??= _appState.addListing(draft);
                   if (!context.mounted) return;
-                  setState(() => _index = 0);
                   await _saveItems();
-                  if (mounted) setState(() => _publishDraftGeneration++);
+                  final prefs = await SharedPreferences.getInstance();
+                  if (!await prefs.remove(_listingDraftKey(draftOwnerId))) {
+                    throw StateError('Could not clear the published draft');
+                  }
+                  if (mounted && _appState.currentUserId == draftOwnerId) {
+                    setState(() {
+                      _index = 0;
+                      _publishDraftGeneration++;
+                    });
+                  }
                   _saveItemToCloud(item);
-                  if (!context.mounted) return;
+                  if (!context.mounted ||
+                      _appState.currentUserId != draftOwnerId) return;
                   Navigator.of(context).pushReplacement(
                     MaterialPageRoute(
                       builder: (_) => SoftBackground(
@@ -8566,6 +8708,8 @@ class _SearchPageState extends State<SearchPage> {
   }
 }
 
+String _listingDraftKey(String uid) => '1212_unpublished_listing_v1:$uid';
+
 class PublishPage extends StatefulWidget {
   const PublishPage(
       {required this.language,
@@ -8573,6 +8717,7 @@ class PublishPage extends StatefulWidget {
       this.boostCredits = 0,
       required this.onPreview,
       this.initialItem,
+      this.draftAccountId,
       this.onSaveEdit,
       super.key});
   final String language;
@@ -8580,6 +8725,7 @@ class PublishPage extends StatefulWidget {
   final int boostCredits;
   final ValueChanged<DraftListing> onPreview;
   final BabyItem? initialItem;
+  final String? draftAccountId;
   final Future<void> Function(DraftListing draft)? onSaveEdit;
 
   @override
@@ -8608,6 +8754,14 @@ class _PublishPageState extends State<PublishPage> {
   late final TextEditingController _priceController;
   late final TextEditingController _swapWishController;
   late final TextEditingController _descriptionController;
+
+  SharedPreferences? _draftPreferences;
+  bool _draftLoading = false;
+  bool _draftRestored = false;
+  bool _draftWriteFailed = false;
+  bool _resettingDraft = false;
+  int _draftWriteRevision = 0;
+  int _photoSelectionRevision = 0;
 
   bool get _isHygieneCategory => kHygieneCategories.contains(_category);
   bool get _isEditing => widget.initialItem != null;
@@ -8646,6 +8800,101 @@ class _PublishPageState extends State<PublishPage> {
     _descriptionController =
         TextEditingController(text: item?.description ?? '');
     _syncHygieneRule();
+    if (!_isEditing && widget.draftAccountId != null) {
+      _draftLoading = true;
+      unawaited(_restoreDraft(widget.draftAccountId!));
+    }
+  }
+
+  Future<void> _restoreDraft(String uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      _draftPreferences = prefs;
+      final raw = prefs.getString(_listingDraftKey(uid));
+      if (raw == null) return;
+      final draft = jsonDecode(raw) as Map<String, dynamic>;
+      String text(String key, [String fallback = '']) =>
+          draft[key] is String ? draft[key] as String : fallback;
+      Iterable<String> strings(String key) =>
+          (draft[key] is List ? draft[key] as List : const [])
+              .whereType<String>();
+      _titleController.text = text('title');
+      _priceController.text = text('price');
+      _swapWishController.text = text('swapWish');
+      _descriptionController.text = text('description');
+      _category = text('category');
+      _condition = text('condition');
+      _ageRange = text('ageRange');
+      _cleanliness = text('cleanliness');
+      _tradeType = text('tradeType', '免費送贈');
+      _handover = text('handover', '面交');
+      _swapWishCategory = text('swapWishCategory', '玩具');
+      _meetingStations = strings('meetingStations').toList();
+      _hygieneConfirmed = draft['hygieneConfirmed'] == true;
+      _isBoosted = draft['isBoosted'] == true;
+      _photos.addAll(strings('photos').take(5).map((path) => XFile(path)));
+      _syncHygieneRule();
+      _draftRestored = true;
+    } catch (_) {
+      _draftWriteFailed = true;
+    } finally {
+      if (mounted) {
+        _titleController.addListener(_saveDraft);
+        _priceController.addListener(_saveDraft);
+        _swapWishController.addListener(_saveDraft);
+        _descriptionController.addListener(_saveDraft);
+        setState(() => _draftLoading = false);
+      }
+    }
+  }
+
+  void _updateDraft(VoidCallback update) {
+    setState(update);
+    _saveDraft();
+  }
+
+  void _saveDraft() {
+    if (_draftPreferences == null || _resettingDraft) return;
+    final snapshot = jsonEncode({
+      'title': _titleController.text,
+      'price': _priceController.text,
+      'swapWish': _swapWishController.text,
+      'description': _descriptionController.text,
+      'category': _category,
+      'condition': _condition,
+      'ageRange': _ageRange,
+      'cleanliness': _cleanliness,
+      'tradeType': _tradeType,
+      'handover': _handover,
+      'swapWishCategory': _swapWishCategory,
+      'meetingStations': _meetingStations,
+      'hygieneConfirmed': _hygieneConfirmed,
+      'isBoosted': _isBoosted,
+      'photos': _photos.map((photo) => photo.path).toList(),
+    });
+    unawaited(_writeDraft(snapshot));
+  }
+
+  Future<void> _writeDraft(String? snapshot) async {
+    final prefs = _draftPreferences;
+    final uid = widget.draftAccountId;
+    if (prefs == null || uid == null) return;
+    final revision = ++_draftWriteRevision;
+    final key = _listingDraftKey(uid);
+    var saved = false;
+    try {
+      saved = snapshot == null
+          ? await prefs.remove(key)
+          : await prefs.setString(key, snapshot);
+    } catch (_) {
+      // Keep the form available so the user can continue editing.
+    }
+    if (mounted &&
+        revision == _draftWriteRevision &&
+        _draftWriteFailed == saved) {
+      setState(() => _draftWriteFailed = !saved);
+    }
   }
 
   (String, String) _splitSwapWish(String? swapWish) {
@@ -8693,7 +8942,10 @@ class _PublishPageState extends State<PublishPage> {
                       child: Text(t('清除草稿', 'Discard draft', '清除草稿'))),
                 ]));
     if (confirmed != true || !mounted) return;
+    _photoSelectionRevision++;
+    _resettingDraft = true;
     setState(() {
+      _draftRestored = false;
       _titleController.clear();
       _priceController.clear();
       _descriptionController.clear();
@@ -8709,6 +8961,8 @@ class _PublishPageState extends State<PublishPage> {
       _recognizedText = '';
       _photoRecognitionStatus = null;
     });
+    _resettingDraft = false;
+    await _writeDraft(null);
   }
 
   Future<void> _pickPhoto() async {
@@ -8721,16 +8975,24 @@ class _PublishPageState extends State<PublishPage> {
 
   Future<void> _addPhoto(ImageSource source) async {
     if (_photos.length >= 5) return;
+    final revision = _photoSelectionRevision;
     try {
       final photo = await _picker.pickImage(
         source: source,
         imageQuality: 82,
         maxWidth: 1600,
       );
-      if (photo == null) return;
+      if (photo == null || !mounted || revision != _photoSelectionRevision) {
+        return;
+      }
       final saved = await _savePickedPhoto(photo);
-      if (!mounted) return;
-      setState(() => _photos.add(saved));
+      if (!mounted ||
+          revision != _photoSelectionRevision ||
+          _photos.length >= 5) {
+        await File(saved.path).delete();
+        return;
+      }
+      _updateDraft(() => _photos.add(saved));
       if (!_isEditing && _photos.length == 1) {
         await _recognizeAndSuggest(saved);
       }
@@ -8746,7 +9008,12 @@ class _PublishPageState extends State<PublishPage> {
   Future<XFile> _savePickedPhoto(XFile photo) async {
     final folder = await getApplicationDocumentsDirectory();
     final name = '1212_${DateTime.now().microsecondsSinceEpoch}.jpg';
-    final savedPath = '${folder.path}/$name';
+    final uid = widget.draftAccountId;
+    final directory = uid == null
+        ? folder
+        : await Directory('${folder.path}/listing_draft_photos/$uid')
+            .create(recursive: true);
+    final savedPath = '${directory.path}/$name';
     await File(photo.path).copy(savedPath);
     return XFile(savedPath);
   }
@@ -8765,7 +9032,7 @@ class _PublishPageState extends State<PublishPage> {
       final labels = await recognizePhotoLabels(photo.path);
       final suggestion = suggestFromImageLabels(labels);
       if (!mounted || !_photos.any((item) => item.path == photo.path)) return;
-      setState(() {
+      _updateDraft(() {
         _photoSuggestion = suggestion;
         _recognizedText = recognizedPhotoText(labels);
         _smartSuggestionApplied = suggestion != null &&
@@ -8813,7 +9080,7 @@ class _PublishPageState extends State<PublishPage> {
   }
 
   void _removePhoto(int index) {
-    setState(() {
+    _updateDraft(() {
       _photos.removeAt(index);
       _photoSuggestion = null;
       _recognizedText = '';
@@ -8823,7 +9090,7 @@ class _PublishPageState extends State<PublishPage> {
   }
 
   void _clearPhotos() {
-    setState(() {
+    _updateDraft(() {
       _photos.clear();
       _photoSuggestion = null;
       _recognizedText = '';
@@ -8872,6 +9139,7 @@ class _PublishPageState extends State<PublishPage> {
   @override
   Widget build(BuildContext context) {
     final t = AppText(widget.language);
+    if (_draftLoading) return const Center(child: CircularProgressIndicator());
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -8889,6 +9157,16 @@ class _PublishPageState extends State<PublishPage> {
                     onPressed: _recognizingPhoto ? null : _discardDraft,
                     child: Text(t('清除草稿', 'Discard draft', '清除草稿'))),
               ]),
+        if (_draftRestored)
+          Text(t(
+              '已還原上次嘅草稿，可以繼續編輯或清除。',
+              'Your draft is restored. Continue editing or discard it.',
+              '已恢复上次的草稿，可以继续编辑或清除。')),
+        if (_draftWriteFailed)
+          Text(t(
+              '未能讀取或儲存草稿，關閉 App 前請留意。',
+              'The draft could not be loaded or saved. Check before closing the app.',
+              '无法读取或保存草稿，请在关闭应用前留意。')),
         const SizedBox(height: 6),
         Text(
             t(
@@ -8967,7 +9245,7 @@ class _PublishPageState extends State<PublishPage> {
           label: t('類別 *', 'Category *', '类别 *'),
           value: _category,
           values: kCategories,
-          onChanged: (value) => setState(() {
+          onChanged: (value) => _updateDraft(() {
             if (_isHygieneCategory && !kHygieneCategories.contains(value)) {
               _condition = _cleanliness = '';
             }
@@ -8982,7 +9260,7 @@ class _PublishPageState extends State<PublishPage> {
               contentPadding: EdgeInsets.zero,
               value: _hygieneConfirmed,
               onChanged: (value) =>
-                  setState(() => _hygieneConfirmed = value == true),
+                  _updateDraft(() => _hygieneConfirmed = value == true),
               title: Text(t('我確認物品全新未拆',
                   'I confirm this item is new and unopened', '我确认物品全新未拆'))),
         SegmentedField(
@@ -8990,7 +9268,7 @@ class _PublishPageState extends State<PublishPage> {
           label: t('方式 *', 'Type *', '方式 *'),
           value: _tradeType,
           values: const ['免費送贈', '出售', '以物易物'],
-          onChanged: (value) => setState(() => _tradeType = value),
+          onChanged: (value) => _updateDraft(() => _tradeType = value),
         ),
         if (_tradeType == '出售')
           AppTextField(
@@ -9003,7 +9281,7 @@ class _PublishPageState extends State<PublishPage> {
             language: widget.language,
             category: _swapWishCategory,
             onCategoryChanged: (value) =>
-                setState(() => _swapWishCategory = value),
+                _updateDraft(() => _swapWishCategory = value),
             controller: _swapWishController,
           ),
         QuickStepLabel(
@@ -9013,14 +9291,14 @@ class _PublishPageState extends State<PublishPage> {
           language: widget.language,
           value: _condition,
           lockedToNew: _isHygieneCategory,
-          onChanged: (value) => setState(() => _condition = value),
+          onChanged: (value) => _updateDraft(() => _condition = value),
         ),
         SelectableChoiceRow(
           language: widget.language,
           label: t('適合年齡 *', 'Suitable age *', '适合年龄 *'),
           values: kAgeRanges,
           value: _ageRange,
-          onChanged: (value) => setState(() => _ageRange = value),
+          onChanged: (value) => _updateDraft(() => _ageRange = value),
         ),
         SelectableChoiceRow(
           language: widget.language,
@@ -9029,7 +9307,7 @@ class _PublishPageState extends State<PublishPage> {
               ? const ['全新未拆']
               : const ['已清潔', '需自行清潔', '全新未拆'],
           value: _cleanliness,
-          onChanged: (value) => setState(() => _cleanliness = value),
+          onChanged: (value) => _updateDraft(() => _cleanliness = value),
         ),
         QuickStepLabel(step: '3', label: t('確認交收', 'Confirm handover', '确认交收')),
         ChoiceSelectionField(
@@ -9037,13 +9315,14 @@ class _PublishPageState extends State<PublishPage> {
           label: t('交收方式 *', 'Handover method *', '交收方式 *'),
           value: _handover,
           values: const ['上門收取', '面交', '速遞到付'],
-          onChanged: (value) => setState(() => _handover = value),
+          onChanged: (value) => _updateDraft(() => _handover = value),
         ),
         if (_handover == '面交')
           MultiStationSelector(
               language: widget.language,
               value: _meetingStations,
-              onChanged: (value) => setState(() => _meetingStations = value)),
+              onChanged: (value) =>
+                  _updateDraft(() => _meetingStations = value)),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: Text(widget.boostCredits > 0
@@ -9069,7 +9348,7 @@ class _PublishPageState extends State<PublishPage> {
           ),
           value: _isBoosted && widget.canUseFreeBoost,
           onChanged: widget.canUseFreeBoost
-              ? (value) => setState(() => _isBoosted = value)
+              ? (value) => _updateDraft(() => _isBoosted = value)
               : null,
         ),
         AppTextField(
@@ -12057,6 +12336,8 @@ class NotificationsPage extends StatelessWidget {
       this.onOpenItem,
       this.onOpenCircle,
       this.onPreferenceChanged,
+      this.onOpenConversationNotice,
+      this.onOpenNotificationSettings,
       this.onMarkAllRead,
       this.onLoadMore,
       this.hasMore,
@@ -12066,6 +12347,9 @@ class NotificationsPage extends StatelessWidget {
   final ValueChanged<Conversation> onOpenConversation;
   final ValueChanged<String>? onOpenItem, onOpenCircle;
   final void Function(String, bool)? onPreferenceChanged;
+  final Future<void> Function(BuildContext, AppNotice)?
+      onOpenConversationNotice;
+  final VoidCallback? onOpenNotificationSettings;
   final VoidCallback onOpenListings, onChanged;
   final VoidCallback? onMarkAllRead, onLoadMore;
   final bool Function()? hasMore;
@@ -12076,6 +12360,9 @@ class NotificationsPage extends StatelessWidget {
         final t = AppText(language),
             events = appState.notices.values.toList()
               ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        final permission = appState.pushPermission;
+        final pushBlocked = permission == AuthorizationStatus.denied ||
+            permission == AuthorizationStatus.notDetermined;
         final labels = {
           'messages': t('私人訊息', 'Private messages', '私人消息'),
           'group_messages': t('群組訊息', 'Group messages', '群组消息'),
@@ -12105,12 +12392,23 @@ class NotificationsPage extends StatelessWidget {
                                 'Alerts for new items matching your recent or saved searches.',
                                 '开启后，提醒最近或已保存搜索的新物品。'))
                             : entry.key == 'push'
-                                ? Text(t(
-                                    '需允許手機通知。App 內通知會保留。',
-                                    'Requires notification permission. In-app notifications are kept.',
-                                    '需允许手机通知。App 内通知会保留。'))
+                                ? Text(pushBlocked
+                                    ? t(
+                                        '手機通知權限未開。App 內通知仍然可用。',
+                                        'Phone notifications are disabled in system settings. In-app notifications still work.',
+                                        '手机通知权限未开启。应用内通知仍可使用。')
+                                    : t(
+                                        '需允許手機通知。App 內通知會保留。',
+                                        'Requires notification permission. In-app notifications are kept.',
+                                        '需允许手机通知。应用内通知会保留。'))
                                 : null,
-                        onChanged: (v) => onPreferenceChanged!(entry.key, v))
+                        onChanged: (v) => onPreferenceChanged!(entry.key, v)),
+                  if (pushBlocked && onOpenNotificationSettings != null)
+                    TextButton.icon(
+                        onPressed: onOpenNotificationSettings,
+                        icon: const Icon(Icons.settings_outlined),
+                        label: Text(t('開啟手機通知設定',
+                            'Open phone notification settings', '打开手机通知设置'))),
                 ]),
           Align(
               alignment: Alignment.centerRight,
@@ -12182,6 +12480,17 @@ class NotificationsPage extends StatelessWidget {
                     : const Icon(Icons.circle,
                         size: 8, color: AppColors.action),
                 onTap: () {
+                  final openConversation = onOpenConversationNotice;
+                  if (openConversation != null &&
+                      !const [
+                        'listing',
+                        'favorite_sold',
+                        'search_match',
+                        'circle'
+                      ].contains(event.kind)) {
+                    unawaited(openConversation(context, event));
+                    return;
+                  }
                   appState.readNotice(event.id);
                   onChanged();
                   if (event.kind == 'listing') {
