@@ -9686,6 +9686,7 @@ class _ItemPhotoGalleryState extends State<ItemPhotoGallery> {
                             child: CloudPhotoImage(
                                 path: widget.paths[i],
                                 fallbackIcon: widget.fallbackIcon,
+                                retryLanguage: widget.language,
                                 fit: BoxFit.contain)),
                       )),
               Positioned(
@@ -9754,6 +9755,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
                       child: CloudPhotoImage(
                           path: widget.paths[i],
                           fallbackIcon: Icons.image_not_supported_outlined,
+                          retryLanguage: widget.language,
                           fit: BoxFit.contain))))),
     );
   }
@@ -12953,6 +12955,40 @@ class ParentCirclesPage extends StatefulWidget {
   State<ParentCirclesPage> createState() => _ParentCirclesPageState();
 }
 
+class _RetryableGroupStream<T> extends StatefulWidget {
+  const _RetryableGroupStream(
+      {required this.sourceKey,
+      required this.subscribe,
+      required this.builder});
+
+  final Object sourceKey;
+  final Stream<T> Function() subscribe;
+  final Widget Function(BuildContext, AsyncSnapshot<T>, VoidCallback) builder;
+
+  @override
+  State<_RetryableGroupStream<T>> createState() =>
+      _RetryableGroupStreamState<T>();
+}
+
+class _RetryableGroupStreamState<T> extends State<_RetryableGroupStream<T>> {
+  late Stream<T> _stream = widget.subscribe();
+
+  @override
+  void didUpdateWidget(covariant _RetryableGroupStream<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sourceKey != widget.sourceKey) _stream = widget.subscribe();
+  }
+
+  void _retry() => setState(() => _stream = widget.subscribe());
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<T>(
+      key: ObjectKey(_stream),
+      stream: _stream,
+      builder: (context, snapshot) =>
+          widget.builder(context, snapshot, _retry));
+}
+
 class _ParentCirclesPageState extends State<ParentCirclesPage> {
   int _circleLimit = 50, _messageLimit = 100;
   final List<String> _draftPhotos = [];
@@ -13454,15 +13490,15 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
                     ? t('建立者', 'Creator', '建立者')
                     : t('離開', 'Leave', '离开'))),
           ]),
-          StreamBuilder<List<CircleMessage>>(
-              stream: widget.backend!
+          _RetryableGroupStream<List<CircleMessage>>(
+              sourceKey: (widget.backend, _user?.uid, circle.id, _messageLimit),
+              subscribe: () => widget.backend!
                   .watchCircleMessages(circle.id, limit: _messageLimit),
-              builder: (context, snapshot) {
+              builder: (context, snapshot, retry) {
                 if (snapshot.hasError) {
-                  return Text(t(
-                      '暫時未能載入訊息，請稍後再試。',
-                      'Messages could not load. Please try again.',
-                      '暂时无法加载消息，请重试。'));
+                  return _loadError(
+                      t('未能載入訊息。', 'Could not load messages.', '无法加载消息。'),
+                      retry);
                 }
                 if (!snapshot.hasData) {
                   return const Center(child: CircularProgressIndicator());
@@ -13471,6 +13507,7 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
                 WidgetsBinding.instance.addPostFrameCallback((_) {
                   final lifecycle = WidgetsBinding.instance.lifecycleState;
                   if (mounted &&
+                      context.mounted &&
                       ModalRoute.of(context)?.isCurrent == true &&
                       (lifecycle == null ||
                           lifecycle == AppLifecycleState.resumed)) {
@@ -13616,6 +13653,17 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
         ],
       ]);
 
+  Widget _loadError(String message, VoidCallback retry) => Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          children: [
+            Text(message),
+            TextButton.icon(
+                onPressed: retry,
+                icon: const Icon(Icons.refresh),
+                label: Text(t('重試', 'Retry', '重试'))),
+          ]);
+
   @override
   Widget build(BuildContext context) {
     if (!_online) {
@@ -13627,12 +13675,28 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
     }
     final selectedId = _selectedCircle;
     if (selectedId != null) {
-      return StreamBuilder<ParentCircle?>(
-          stream: widget.backend!.watchCircle(selectedId),
-          builder: (context, group) {
-            if (group.hasError ||
-                (group.connectionState != ConnectionState.waiting &&
-                    group.data == null)) {
+      return _RetryableGroupStream<ParentCircle?>(
+          sourceKey: (widget.backend, _user?.uid, selectedId),
+          subscribe: () => widget.backend!.watchCircle(selectedId),
+          builder: (context, group, retry) {
+            if (group.hasError) {
+              final denied = group.error is FirebaseException &&
+                  (group.error as FirebaseException).code ==
+                      'permission-denied';
+              return Column(children: [
+                if (denied)
+                  Text(t('你而家冇權限查看呢個群組。',
+                      'You do not have access to this group.', '你现在无权查看这个群组。'))
+                else
+                  _loadError(
+                      t('未能載入群組。', 'Could not load group.', '无法加载群组。'), retry),
+                TextButton(
+                    onPressed: () => setState(() => _selectedCircle = null),
+                    child: Text(t('返回群組列表', 'Back to groups', '返回群组列表')))
+              ]);
+            }
+            if (group.connectionState != ConnectionState.waiting &&
+                group.data == null) {
               return Column(children: [
                 Text(t(
                     '群組已無法查看，請確認邀請或成員資格。',
@@ -13663,11 +13727,14 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
                     _room(group.data!, member.data?.exists == true));
           });
     }
-    return StreamBuilder<List<ParentCircle>>(
-        stream: widget.backend!.watchMyCircles(),
-        builder: (context, mine) => StreamBuilder<List<ParentCircle>>(
-            stream: widget.backend!.watchCircles(limit: _circleLimit),
-            builder: (context, public) {
+    return _RetryableGroupStream<List<ParentCircle>>(
+        sourceKey: (widget.backend, _user?.uid),
+        subscribe: () => widget.backend!.watchMyCircles(),
+        builder: (context, mine, retryMine) => _RetryableGroupStream<
+                List<ParentCircle>>(
+            sourceKey: (widget.backend, _user?.uid, _circleLimit),
+            subscribe: () => widget.backend!.watchCircles(limit: _circleLimit),
+            builder: (context, public, retryPublic) {
               final own = mine.data ?? <ParentCircle>[];
               final ownIds = own.map((group) => group.id).toSet();
               final others = (public.data ?? <ParentCircle>[])
@@ -13745,25 +13812,30 @@ class _ParentCirclesPageState extends State<ParentCirclesPage> {
                         icon: const Icon(Icons.vpn_key_outlined),
                         label: Text(t('用邀請碼加入私人群組',
                             'Join a private group with a code', '用邀请码加入私人群组'))),
-                    if (mine.hasError || public.hasError)
-                      Text(t(
-                          '暫時未能載入群組，請稍後再試。',
-                          'Could not load groups. Please try again.',
-                          '暂时无法加载群组，请重试。')),
+                    if (mine.hasError)
+                      _loadError(
+                          t('未能載入我嘅群組。', 'Could not load your groups.',
+                              '无法加载我的群组。'),
+                          retryMine),
                     if (own.isNotEmpty) ...[
                       SectionTitle(t('我的群組', 'My groups', '我的群组')),
                       cards(own)
                     ],
                     const SizedBox(height: 12),
                     SectionTitle(t('公開群組', 'Public groups', '公开群组')),
-                    if (public.connectionState == ConnectionState.waiting &&
-                        !public.hasData)
+                    if (public.hasError)
+                      _loadError(
+                          t('未能載入公開群組。', 'Could not load public groups.',
+                              '无法加载公开群组。'),
+                          retryPublic)
+                    else if (!public.hasData ||
+                        (!mine.hasData && !mine.hasError))
                       const Center(child: CircularProgressIndicator())
-                    else if (others.isEmpty)
+                    else if (others.isNotEmpty)
+                      cards(others)
+                    else if (mine.hasData)
                       Text(t('暫時未有其他公開群組。', 'No other public groups yet.',
-                          '暂时没有其他公开群组。'))
-                    else
-                      cards(others),
+                          '暂时没有其他公开群组。')),
                     if ((public.data?.length ?? 0) >= _circleLimit)
                       TextButton.icon(
                           key: const ValueKey('more-public-groups'),
@@ -14233,35 +14305,76 @@ class SectionTitle extends StatelessWidget {
   }
 }
 
-class CloudPhotoImage extends StatelessWidget {
+class CloudPhotoImage extends StatefulWidget {
   const CloudPhotoImage(
       {required this.path,
       required this.fallbackIcon,
       this.height,
       this.width,
       this.fit = BoxFit.cover,
+      this.retryLanguage,
       super.key});
   final String path;
   final IconData fallbackIcon;
   final double? height;
   final double? width;
   final BoxFit fit;
+  final String? retryLanguage;
+
+  @override
+  State<CloudPhotoImage> createState() => _CloudPhotoImageState();
+}
+
+class _CloudPhotoImageState extends State<CloudPhotoImage> {
+  int _attempt = 0;
+
+  Future<void> _retry(ImageProvider<Object> provider, String path) async {
+    await provider.evict();
+    if (!mounted || widget.path != path) return;
+    setState(() => _attempt++);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final fallback = Icon(fallbackIcon, color: AppColors.blue);
-    if (isCloudPhotoPath(path)) {
-      return Image.network(path,
-          height: height,
-          width: width,
-          fit: fit,
-          errorBuilder: (_, __, ___) => fallback);
-    }
-    return Image.file(File(path),
-        height: height,
-        width: width,
-        fit: fit,
-        errorBuilder: (_, __, ___) => fallback);
+    final path = widget.path;
+    final ImageProvider<Object> provider =
+        isCloudPhotoPath(path) ? NetworkImage(path) : FileImage(File(path));
+    final fallback = Icon(widget.fallbackIcon, color: AppColors.blue);
+    final language = widget.retryLanguage;
+    return Image(
+        key: ValueKey((path, _attempt)),
+        image: provider,
+        height: widget.height,
+        width: widget.width,
+        fit: widget.fit,
+        frameBuilder: language == null
+            ? null
+            : (context, child, frame, synchronous) {
+                if (synchronous || frame != null) return child;
+                final t = AppText(language);
+                return Center(
+                    child: Icon(Icons.image_outlined,
+                        color: AppColors.action,
+                        semanticLabel: t('載入相片中', 'Loading photo', '正在加载照片')));
+              },
+        errorBuilder: (context, error, stackTrace) {
+          if (language == null) return fallback;
+          final t = AppText(language);
+          return Center(
+              child: Card(
+                  child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        fallback,
+                        Text(t('未能載入相片', 'Could not load photo', '无法加载照片'),
+                            textAlign: TextAlign.center),
+                        TextButton.icon(
+                            onPressed: () => _retry(provider, path),
+                            icon: const Icon(Icons.refresh),
+                            label: Text(
+                                t('重試載入相片', 'Retry loading photo', '重试加载照片'))),
+                      ]))));
+        });
   }
 }
 
@@ -15945,6 +16058,7 @@ class _ChatInputBarState extends State<ChatInputBar> {
                       counterText: '',
                       border: InputBorder.none))),
           IconButton(
+              tooltip: t('傳送訊息', 'Send message', '发送消息'),
               onPressed: widget.enabled ? _send : null,
               icon: const Icon(Icons.send, color: AppColors.action)),
         ],
@@ -16797,10 +16911,39 @@ class _StationPicker extends StatefulWidget {
 
 class _StationPickerState extends State<_StationPicker> {
   late final Set<String> _selected = widget.value.toSet();
+  final _searchController = TextEditingController();
   String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _search(String text) =>
+      setState(() => _query = text.trim().toLowerCase());
+
+  void _clearSearch() {
+    _searchController.clear();
+    _search('');
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = AppText(widget.language);
+    const english = AppText('English');
+    final matchingRegions = kMtrStationsByRegion.entries
+        .map((region) => MapEntry(
+            region.key,
+            region.value.where((station) {
+              final label = '$station站';
+              return '$label ${t.value(label)} ${english.value(label)}'
+                  .toLowerCase()
+                  .contains(_query);
+            }).toList()))
+        .where((region) => region.value.isNotEmpty)
+        .toList(growable: false);
+
     return SafeArea(
         child: SizedBox(
             height: MediaQuery.sizeOf(context).height * .85,
@@ -16816,33 +16959,40 @@ class _StationPickerState extends State<_StationPicker> {
                       '可同时选择住处及工作地点附近的车站。')),
                   const SizedBox(height: 12),
                   TextField(
-                      onChanged: (v) =>
-                          setState(() => _query = v.trim().toLowerCase()),
+                      controller: _searchController,
+                      onChanged: _search,
                       decoration: InputDecoration(
                           prefixIcon: const Icon(Icons.search),
+                          suffixIcon: _searchController.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  tooltip: t('清除搜尋', 'Clear search', '清除搜索'),
+                                  onPressed: _clearSearch,
+                                  icon: const Icon(Icons.clear)),
                           hintText:
                               t('搜尋港鐵站', 'Search MTR stations', '搜索港铁站'))),
                   Expanded(
                       child: ListView(children: [
-                    for (final region in kMtrStationsByRegion.entries) ...[
+                    if (matchingRegions.isEmpty)
+                      Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 20),
+                          child:
+                              Text(t('搵唔到車站', 'No stations found', '找不到车站'))),
+                    for (final region in matchingRegions) ...[
                       Padding(
                           padding: const EdgeInsets.only(top: 16, bottom: 4),
                           child: Text(t.value(region.key),
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold))),
                       for (final station in region.value)
-                        if (_query.isEmpty ||
-                            '$station ${t.value('$station站')}'
-                                .toLowerCase()
-                                .contains(_query))
-                          CheckboxListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(t.value('$station站')),
-                              value: _selected.contains(station),
-                              onChanged: (checked) => setState(() =>
-                                  checked == true
-                                      ? _selected.add(station)
-                                      : _selected.remove(station))),
+                        CheckboxListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(t.value('$station站')),
+                            value: _selected.contains(station),
+                            onChanged: (checked) => setState(() =>
+                                checked == true
+                                    ? _selected.add(station)
+                                    : _selected.remove(station))),
                     ]
                   ])),
                   SizedBox(

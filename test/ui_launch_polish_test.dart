@@ -212,6 +212,34 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'an unmatched station search can be cleared without losing selections',
+      (tester) async {
+    List<String>? stations;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: MultiStationSelector(
+      language: 'English',
+      value: const ['太古'],
+      onChanged: (value) => stations = value,
+    ))));
+    await tester.tap(find.text('Meeting stations (choose several)'));
+    await tester.pumpAndSettle();
+    final search = find.byType(TextField);
+    await tester.enterText(search, 'No such station');
+    await tester.pumpAndSettle();
+    expect(find.text('No stations found'), findsOneWidget);
+    expect(find.byType(CheckboxListTile), findsNothing);
+
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+    expect(find.text('No stations found'), findsNothing);
+    expect(find.byType(CheckboxListTile), findsWidgets);
+    await tester.tap(find.text('Use 1 stations'));
+    await tester.pumpAndSettle();
+    expect(stations, ['太古']);
+  });
+
   testWidgets('home uses full-width grid photos and equally sized actions',
       (tester) async {
     tester.view.physicalSize = const Size(390, 844);
